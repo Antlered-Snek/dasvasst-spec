@@ -1,0 +1,13 @@
+argostranslate
+faster-whisper
+langid
+numpy
+ollama
+piper-tts
+Pillow
+pyperclip
+pypdf
+rapidocr-onnxruntime
+sounddevice
+nvidia-cublas-cu12
+nvidia-cudnn-cu12

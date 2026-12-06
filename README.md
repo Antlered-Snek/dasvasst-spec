@@ -1,0 +1,48 @@
+# Datasheet Reader
+
+The project has two entry points:
+
+- `spec_agent.py` listens for the wake phrase **“hey spec”** and routes voice commands.
+- `spec_tool.py` ingests files or answers questions directly from a terminal.
+
+Voice-agent settings are at the top of `spec_agent.py`. By default, commands require a
+spoken yes/no confirmation, responses are spoken aloud, and recordings use six-second
+chunks. Adjust `CONFIRM_ACTIONS`, `SPEAK_RESPONSES`, `CHUNK_SEC`, and
+`FOLLOWUP_CHUNK_SEC` there to change those behaviors. Unclear requests prompt for
+clarification and listen for a follow-up rather than running an action.
+
+## Setup
+
+Use Python 3.10 or later, install the packages in `requirements.txt`, and install
+[Ollama](https://ollama.com/). Start Ollama and download the default model:
+
+```sh
+python -m pip install -r requirements.txt
+ollama pull qwen2.5:3b
+```
+
+Set `DATASHEET_LLM_MODEL` to use a different model already available in Ollama.
+Voice input and output require a working microphone and audio device.
+Non-English source files also need the matching Argos Translate language pair installed.
+
+## Use
+
+Put source files in `inputs/` (it is created automatically) and run:
+
+```sh
+python3 spec_tool.py ingest inputs/component.pdf
+python3 spec_tool.py ask specs_md/component.md "What is the maximum supply voltage?"
+python3 spec_tool.py ask specs_md/component.md --voice --speak
+python3 spec_tool.py ingest --clipboard
+python3 spec_agent.py
+```
+
+Supported input types are PDF, common image formats, TXT, Markdown, and LOG.
+Files passed from elsewhere are copied into `inputs/`. Generated summaries are
+written to `specs_md/`; both directories live beside the scripts, independent of
+the current terminal directory. Voice transcription models are cached in
+`models/whisper/`. PDF page numbers are retained for citations.
+
+The local model must be running in Ollama before ingestion or question answering.
+Scanned PDFs without selectable text currently need OCR'd images or text before
+ingestion.

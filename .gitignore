@@ -1,2 +1,7 @@
 .editorconfig
 .vscode
+inputs/
+specs_md/
+models/
+__pycache__/
+*.py[cod]

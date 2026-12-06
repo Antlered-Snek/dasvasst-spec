@@ -1,167 +1,386 @@
+"""Ingest datasheets into cited Markdown summaries and answer questions about them."""
+
 import argparse
-import io
 import os
-import wave
-import numpy as np
-import pyperclip
-import sounddevice as sd
-from PIL import ImageGrab
-from pypdf import PdfReader
-from rapidocr_onnxruntime import RapidOCR
-import langid
-import argostranslate.translate
-import ollama
-from faster_whisper import WhisperModel
-from piper import PiperVoice
+import re
+import shutil
+import sys
+from datetime import datetime
+from pathlib import Path
 
-# Configs
-PWD = "/mnt/2ABE6E23BE6DE7B1/Users/AntleredSnek/Documents/Code Stuff/Python/datasheet-reader/"
-LLM_MODEL = f"{PWD}qwen2.5:3b"
-VOICE_MODEL = f"{PWD}/voices/en_US-lessac-medium.onnx"
-OUT_DIR = f"{PWD}/specs_md"
-os.makedirs(OUT_DIR, exist_ok=True)
+WORK_DIR = Path(__file__).resolve().parent
+INPUT_DIR = WORK_DIR / "inputs"
+OUT_DIR = WORK_DIR / "specs_md"
+WHISPER_MODEL_DIR = WORK_DIR / "models" / "whisper"
+VOICE_MODEL = WORK_DIR / "voices" / "en_US-lessac-medium.onnx"
+LLM_MODEL = os.environ.get("DATASHEET_LLM_MODEL", "qwen2.5:3b")
+SUPPORTED_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".bmp", ".webp", ".txt", ".md", ".log"}
+MAX_SOURCE_CHARS = 5000
+
+# Keep all generated and copied files beside the scripts, regardless of launch directory.
+INPUT_DIR.mkdir(exist_ok=True)
+OUT_DIR.mkdir(exist_ok=True)
 
 
-# Functions and Processes
-# - - - OCR
+def _clipboard_content() -> tuple[str, str]:
+	"""Read clipboard text or an image and persist a copy in the workspace inputs folder."""
+	from PIL import ImageGrab
+
+	clipboard_image = ImageGrab.grabclipboard()
+	timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+	if clipboard_image is not None and hasattr(clipboard_image, "save"):
+		source_path = INPUT_DIR / f"clipboard-{timestamp}.png"
+		clipboard_image.save(source_path)
+		from rapidocr_onnxruntime import RapidOCR
+
+		result, _ = RapidOCR()(str(source_path))
+		text = "\n".join(line[1] for line in result) if result else ""
+		return source_path.name, text
+
+	import pyperclip
+
+	text = pyperclip.paste() or ""
+	source_path = INPUT_DIR / f"clipboard-{timestamp}.txt"
+	source_path.write_text(text, encoding="utf-8")
+	return source_path.name, text
+
+
+def _copy_input(source: str | os.PathLike[str]) -> Path:
+	"""Copy external inputs into the project input folder while preserving their names."""
+	path = Path(source).expanduser().resolve()
+	if not path.is_file():
+		raise FileNotFoundError(f"Input file does not exist: {path}")
+	if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+		raise ValueError(f"Unsupported input type: {path.suffix or '(no extension)'}")
+
+	try:
+		path.relative_to(INPUT_DIR.resolve())
+		return path
+	except ValueError:
+		pass
+
+	destination = INPUT_DIR / path.name
+	index = 2
+	while destination.exists():
+		destination = INPUT_DIR / f"{path.stem}-{index}{path.suffix}"
+		index += 1
+	shutil.copy2(path, destination)
+	return destination
+
+
 def extract_source(source: str | None, from_clipboard: bool) -> tuple[str, str]:
+	"""Extract text from a supported input and keep a workspace copy of the source."""
 	if from_clipboard:
-		img = ImageGrab.grabclipboard()
-		if img is not None and hasattr(img, "tobytes"):
-			ocr = RapidOCR()
-			res, _ = ocr(np.array(img))
-			text = "\n".join([r[1] for r in res]) if res else ""
-			return "clipboard_image", text
-		return "clipboard_text", pyperclip.paste() or ""
+		return _clipboard_content()
+	if source is None:
+		raise ValueError("Provide an input file or use --clipboard.")
 
-	ext = os.path.splitext(source)[1].lower()
-	name = os.path.basename(source)
-	if ext in [".png", ".jpg", ".jpeg", ".bmp", ".webp"]:
-		ocr = RapidOCR()
-		res, _ = ocr(source)
-		text = "\n".join([r[1] for r in res]) if res else ""
-		return name, text
-	if ext == ".pdf":
-		reader = PdfReader(source)
-		text = "\n".join([(p.extract_text() or "") for p in reader.pages])
-		return name, text
-	with open(source, "r", encoding="utf-8", errors="ignore") as f:
-		return name, f.read()
+	path = _copy_input(source)
+	extension = path.suffix.lower()
+	if extension in {".png", ".jpg", ".jpeg", ".bmp", ".webp"}:
+		from rapidocr_onnxruntime import RapidOCR
 
-# - - - NLP
+		result, _ = RapidOCR()(str(path))
+		text = "\n".join(line[1] for line in result) if result else ""
+	elif extension == ".pdf":
+		from pypdf import PdfReader
+
+		pages = []
+		for page_number, page in enumerate(PdfReader(str(path)).pages, start=1):
+			# Explicit page labels travel with the text into extraction and citation prompts.
+			page_text = (page.extract_text() or "").strip()
+			pages.append(f"[Page {page_number}]\n{page_text}")
+		text = "\n\n".join(pages)
+	else:
+		text = path.read_text(encoding="utf-8", errors="replace")
+
+	if not text.strip():
+		raise ValueError(
+			f"No text could be extracted from {path.name}. "
+			"Scanned PDFs need to be converted to images or OCR'd before ingestion."
+		)
+	return path.name, text
+
+
+def _split_long_text(text: str, max_chars: int) -> list[str]:
+	"""Split long text near whitespace so each source excerpt fits the local model context."""
+	parts = []
+	remaining = text.strip()
+	while len(remaining) > max_chars:
+		cut = remaining.rfind(" ", 0, max_chars + 1)
+		if cut < max_chars // 2:
+			cut = max_chars
+		parts.append(remaining[:cut].strip())
+		remaining = remaining[cut:].strip()
+	if remaining:
+		parts.append(remaining)
+	return parts
+
+
+def split_source_text(text: str, max_chars: int = MAX_SOURCE_CHARS) -> list[str]:
+	"""Chunk all source pages without losing the page number attached to each excerpt."""
+	if max_chars < 1:
+		raise ValueError("max_chars must be a positive integer.")
+
+	page_sections = re.split(r"(?m)(?=^\[Page \d+\]\s*$)", text.strip())
+	chunks = []
+	for section in page_sections:
+		if not section.strip():
+			continue
+		match = re.match(r"(?m)^\[Page (\d+)\]\s*$", section)
+		page_label = f"[Page {match.group(1)}]\n" if match else ""
+		body = section[match.end():].strip() if match else section.strip()
+		if not body:
+			chunks.append(page_label.rstrip())
+			continue
+
+		paragraphs = re.split(r"\n\s*\n", body)
+		current = ""
+		for paragraph in paragraphs:
+			for piece in _split_long_text(paragraph, max(1, max_chars - len(page_label))):
+				candidate = f"{current}\n\n{piece}".strip()
+				if current and len(page_label) + len(candidate) > max_chars:
+					chunks.append(f"{page_label}{current}")
+					current = piece
+				else:
+					current = candidate
+		if current:
+			chunks.append(f"{page_label}{current}")
+	return chunks
+
+
+def _normalize_language(text: str) -> tuple[str, str]:
+	"""Detect the source language and translate non-English text for consistent extraction."""
+	import argostranslate.translate
+	import langid
+
+	language, _ = langid.classify(text)
+	if language == "en":
+		return language, text
+	try:
+		translated = argostranslate.translate.translate(text, language, "en")
+	except Exception as exc:
+		raise RuntimeError(
+			f"Detected language {language!r}, but no working Argos translation to English "
+			f"is available. Install its language pair or provide English source text. Details: {exc}"
+		) from exc
+	return language, translated
+
+
 def normalize_lang(text: str) -> str:
-	lang, _ = langid.classify(text)
-	if lang != "en":
-		try:
-			return argostranslate.translate.translate(text, lang, "en")
-		except Exception:
-			return text
-	return text
+	"""Return English text for callers that only need the normalized source."""
+	return _normalize_language(text)[1]
 
 
-# - - - LLM generates .md
+def _chat(messages: list[dict[str, str]]) -> str:
+	"""Call the configured local Ollama model and report server/model errors clearly."""
+	import ollama
+
+	try:
+		response = ollama.chat(model=LLM_MODEL, messages=messages)
+	except Exception as exc:
+		raise RuntimeError(
+			f"Could not use Ollama model {LLM_MODEL!r}. Start Ollama and ensure the model "
+			f"is installed (ollama pull {LLM_MODEL}). Details: {exc}"
+		) from exc
+	return response["message"]["content"]
+
+
+def _extract_section_bodies(markdown: str) -> dict[str, list[str]]:
+	"""Collect model output under the four headings required by schema.md."""
+	headings = {
+		"1. CRITICAL": "critical",
+		"2. HIGH": "high",
+		"3. MEDIUM": "medium",
+		"Audit Notes": "audit",
+	}
+	sections = {key: [] for key in headings.values()}
+	active = None
+	for line in markdown.splitlines():
+		if line.startswith("## ") and not line.startswith("### "):
+			active = next((value for heading, value in headings.items() if heading in line), None)
+			continue
+		if active and line.strip():
+			sections[active].append(line)
+	return sections
+
+
+def _apply_source_citation(lines: list[str], citation: str) -> list[str]:
+	"""Replace model-provided citations with the known source for this excerpt."""
+	cited_lines = []
+	for line in lines:
+		if re.search(r"\*\*Audit Status:\*\*", line, flags=re.IGNORECASE):
+			continue
+		# Citations come from extracted source metadata, not unverified model output.
+		line = re.sub(r"\s*\((?:p\.\s*[^)]*|source:\s*[^)]*)\)", "", line, flags=re.IGNORECASE)
+		if line.strip():
+			cited_lines.append(f"{line.rstrip()} {citation}")
+	return cited_lines
+
+
 def build_and_audit_md(source_name: str, raw_text: str) -> str:
-	norm_text = normalize_lang(raw_text)
+	"""Build a source-cited Markdown summary by extracting and auditing every text chunk."""
+	if not raw_text.strip():
+		raise ValueError("The source contains no readable text.")
+	detected_language, normalized_text = _normalize_language(raw_text)
 
 	draft_prompt = (
-		"Convert this technical text into a structured Markdown spec sheet.\n"
-		"Rank items by importance (CRITICAL, HIGH, MEDIUM) and include spec type "
-		"(e.g., Electrical, Thermal, Timing, Interface, Exceptions).\n"
-		"Every item must have a concise explanation of why it matters.\n"
-		"Use sections: '## 1. CRITICAL Constraints', '## 2. HIGH Importance', "
-		"'## 3. MEDIUM / Reference Notes', and '## Audit Notes'."
+		"Extract technical datasheet facts as Markdown using exactly these headings: "
+		"'## 1. CRITICAL Constraints (Safety, Absolute Maximums, Hard Limits)', "
+		"'## 2. HIGH Importance (Operating Ranges, Interfaces, Timing)', "
+		"'## 3. MEDIUM / Reference Notes (Defaults, Packaging, General Behavior)', "
+		"and '## Audit Notes'. Rank each fact, name its category, and explain briefly why it matters. "
+		"Write each fact as one concise bullet, for example "
+		"'- **[Electrical / Power | Critical]** Maximum supply voltage is 5.5 V — exceeding "
+		"this limit risks damage.' Replace the example with facts from the source; never output "
+		"the words 'fact' or 'why it matters' as placeholders. Do not split a fact into "
+		"separate Fact, Category, or Explanation bullets. Do not add per-fact audit statuses. "
+		"Cite every fact immediately with its original source, using '(p. N)' for [Page N] "
+		"and '(source: filename)' when no page number exists. Never invent a value, page, or citation; "
+		"write 'Not specified in this excerpt' for empty sections."
 	)
-	draft = ollama.chat(
-		model=LLM_MODEL,
-		messages=[
-			{"role": "system", "content": draft_prompt},
-			{"role": "user", "content": norm_text[:4000]},
-		],
-	)["message"]["content"]
-
 	audit_prompt = (
-		"Compare the DRAFT Markdown against the ORIGINAL source text.\n"
-		"Check for missing numbers/limits, wrong units, or missed exceptions/footnotes.\n"
-		"Return the corrected, complete Markdown document using the same headings, "
-		"and record what was checked or fixed under '## Audit Notes'."
+		"Audit the draft against only the original excerpt below. Correct unsupported claims, "
+		"numbers, units, and citations; do not add outside knowledge. Keep all four headings "
+		"and cite every fact. State briefly what was checked under Audit Notes. Add "
+		"'**Audit Status:** PASS' if no corrections were needed or "
+		"'**Audit Status:** FIXED_OMISSIONS' if claims were corrected or removed."
 	)
-	audited = ollama.chat(
-		model=LLM_MODEL,
-		messages=[
+	merged = {key: [] for key in ("critical", "high", "medium", "audit")}
+	chunks = split_source_text(normalized_text)
+	audit_status = "PASS"
+	for chunk_number, chunk in enumerate(chunks, start=1):
+		draft = _chat([
+			{"role": "system", "content": draft_prompt},
+			{"role": "user", "content": f"Source: {source_name}\n\n{chunk}"},
+		])
+		audited = _chat([
 			{"role": "system", "content": audit_prompt},
-			{
-				"role": "user",
-				"content": f"ORIGINAL:\n{norm_text[:4000]}\n\nDRAFT:\n{draft}",
-			},
-		],
-	)["message"]["content"]
+			{"role": "user", "content": f"ORIGINAL:\n{chunk}\n\nDRAFT:\n{draft}"},
+		])
+		draft_sections = _extract_section_bodies(draft)
+		audited_sections = _extract_section_bodies(audited)
+		required_sections = ("critical", "high", "medium")
+		audit_incomplete = not all(audited_sections[section] for section in required_sections)
+		if audit_incomplete:
+			# Keep useful extracted facts, but mark the missing audit response explicitly.
+			audit_status = "AUDIT_INCOMPLETE"
+			chosen_sections = draft_sections
+		else:
+			chosen_sections = audited_sections
+		if audit_status != "AUDIT_INCOMPLETE" and re.search(
+			r"\bFIXED_OMISSIONS\b", audited, flags=re.IGNORECASE
+		):
+			audit_status = "FIXED_OMISSIONS"
+		page_match = re.match(r"^\[Page (\d+)\]", chunk)
+		citation = f"(p. {page_match.group(1)})" if page_match else f"(source: {source_name})"
+		if audit_incomplete:
+			merged["audit"].append(
+				f"- Audit response omitted summary sections; retained the draft for source verification. {citation}"
+			)
+		for section, lines in chosen_sections.items():
+			if lines:
+				merged[section].extend(_apply_source_citation(lines, citation))
+		merged["audit"].append(
+			f"- Checked source excerpt {chunk_number} of {len(chunks)}. {citation}"
+		)
 
-	stem = os.path.splitext(source_name)[0]
-	md_path = os.path.join(OUT_DIR, f"{stem}.md")
-	with open(md_path, "w", encoding="utf-8") as f:
-		f.write(f"# Source: {source_name}\n\n{audited}\n")
-	return md_path
+	headings = (
+		("critical", "## 1. CRITICAL Constraints (Safety, Absolute Maximums, Hard Limits)"),
+		("high", "## 2. HIGH Importance (Operating Ranges, Interfaces, Timing)"),
+		("medium", "## 3. MEDIUM / Reference Notes (Defaults, Packaging, General Behavior)"),
+		("audit", "## Audit Notes"),
+	)
+	output = []
+	for section, heading in headings:
+		output.append(heading)
+		output.extend(merged[section] or ["- Not specified in the source."])
 
-# - - - Speech Recognition
+	safe_stem = Path(source_name).stem or "datasheet"
+	output_path = OUT_DIR / f"{safe_stem}.md"
+	header = (
+		f"# Source: {source_name}\n"
+		f"- **Detected Language:** {detected_language}\n"
+		f"- **Audit Status:** {audit_status}\n\n"
+	)
+	output_path.write_text(header + "\n".join(output) + "\n", encoding="utf-8")
+	return str(output_path)
+
+
 def listen_voice(seconds: int = 5, sr: int = 16000) -> str:
+	"""Record a short question and transcribe it with the local Whisper model."""
+	import sounddevice as sd
+	from faster_whisper import WhisperModel
+
 	print(f"[MIC] Recording for {seconds}s...")
 	audio = sd.rec(int(seconds * sr), samplerate=sr, channels=1, dtype="float32")
 	sd.wait()
-	model = WhisperModel("tiny", device="cpu", compute_type="int8")
+	WHISPER_MODEL_DIR.mkdir(parents=True, exist_ok=True)
+	model = WhisperModel(
+		"tiny",
+		device="cpu",
+		compute_type="int8",
+		download_root=str(WHISPER_MODEL_DIR),
+	)
 	segments, _ = model.transcribe(audio.flatten(), beam_size=1)
-	return " ".join([s.text.strip() for s in segments]).strip()
+	return " ".join(segment.text.strip() for segment in segments).strip()
 
-# - - - TTS
-def speak_answer(text: str):
-	voice = PiperVoice.load(VOICE_MODEL)
-	buf = io.BytesIO()
-	with wave.open(buf, "wb") as wf:
-		voice.synthesize_wav(text, wf)
-	buf.seek(0)
-	with wave.open(buf, "rb") as wf:
-		rate = wf.getframerate()
-		data = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16)
-	sd.play(data, samplerate=rate)
+
+def speak_answer(text: str) -> None:
+	"""Speak an answer using the bundled local Piper voice."""
+	import sounddevice as sd
+	import wave
+	from piper import PiperVoice
+
+	if not VOICE_MODEL.is_file():
+		raise FileNotFoundError(f"Bundled voice model is missing: {VOICE_MODEL}")
+	voice = PiperVoice.load(str(VOICE_MODEL))
+	import io
+	import numpy as np
+
+	buffer = io.BytesIO()
+	with wave.open(buffer, "wb") as wav_file:
+		voice.synthesize_wav(text, wav_file)
+	buffer.seek(0)
+	with wave.open(buffer, "rb") as wav_file:
+		sample_rate = wav_file.getframerate()
+		audio = np.frombuffer(wav_file.readframes(wav_file.getnframes()), dtype=np.int16)
+	sd.play(audio, samplerate=sample_rate)
 	sd.wait()
 
-# - - - LLM answer from .md
-def answer_from_md(md_path: str, question: str, speak: bool = False):
-	with open(md_path, "r", encoding="utf-8") as f:
-		md_content = f.read()
 
-	reply = ollama.chat(
-		model=LLM_MODEL,
-		messages=[
-			{
-				"role": "system",
-				"content": (
-					"Answer strictly using the provided Markdown spec sheet. "
-					"Cite the importance level and explain clearly. If missing, say so."
-				),
-			},
-			{
-				"role": "user",
-				"content": f"SPEC SHEET:\n{md_content}\n\nQUESTION:\n{question}",
-			},
-		],
-	)["message"]["content"]
+def answer_from_md(md_path: str, question: str, speak: bool = False) -> str:
+	"""Answer a question using one generated Markdown datasheet summary."""
+	path = Path(md_path).expanduser().resolve()
+	if not path.is_file():
+		raise FileNotFoundError(f"Markdown spec sheet does not exist: {path}")
+	md_content = path.read_text(encoding="utf-8")
+	if not md_content.strip():
+		raise ValueError(f"Markdown spec sheet is empty: {path}")
+	if not question.strip():
+		raise ValueError("A question is required.")
 
+	reply = _chat([
+		{
+			"role": "system",
+			"content": (
+				"Answer only from the provided Markdown spec sheet. Include the relevant source "
+				"page citation when available. State clearly if the answer is not in the sheet."
+			),
+		},
+		{"role": "user", "content": f"SPEC SHEET:\n{md_content}\n\nQUESTION:\n{question}"},
+	])
 	print(f"\n{reply}\n")
 	if speak:
 		speak_answer(reply)
+	return reply
 
 
-def setup_terminal_inputs() -> argparse:
-	return parser
-
-
-
-# Main
-if __name__ == "__main__":
-	
+def build_parser() -> argparse.ArgumentParser:
+	"""Create the command-line interface for standalone testing and ingestion."""
 	parser = argparse.ArgumentParser(
 		prog="spec_tool.py",
-		description="Offline datasheet and spec constraint verifier.",
+		description="Ingest datasheets into cited Markdown and answer questions locally.",
 		epilog=(
 			"Examples:\n"
 			"  python spec_tool.py ingest ./datasheets/sensor.pdf\n"
@@ -170,24 +389,42 @@ if __name__ == "__main__":
 		),
 		formatter_class=argparse.RawDescriptionHelpFormatter,
 	)
-	sub = parser.add_subparsers(dest="cmd", required=True)
+	subparsers = parser.add_subparsers(dest="cmd", required=True)
+	ingest = subparsers.add_parser("ingest", help="Extract and summarize a datasheet.")
+	ingest.add_argument("source", nargs="?", help="PDF, image, text, Markdown, or log file.")
+	ingest.add_argument("--clipboard", action="store_true", help="Read clipboard text or image.")
+	ask = subparsers.add_parser("ask", help="Ask a question about a generated Markdown spec.")
+	ask.add_argument("md_file", help="Path to a Markdown spec sheet.")
+	ask.add_argument("question", nargs="?", help="Question to answer.")
+	ask.add_argument("--voice", action="store_true", help="Record the question from a microphone.")
+	ask.add_argument("--speak", action="store_true", help="Speak the answer aloud.")
+	return parser
 
-	p_in = sub.add_parser("ingest")
-	p_in.add_argument("source", nargs="?")
-	p_in.add_argument("--clipboard", action="store_true")
 
-	p_ask = sub.add_parser("ask")
-	p_ask.add_argument("md_file")
-	p_ask.add_argument("question", nargs="?")
-	p_ask.add_argument("--voice", action="store_true")
-	p_ask.add_argument("--speak", action="store_true")
+def main(argv: list[str] | None = None) -> int:
+	"""Run the CLI and turn operational errors into visible, nonzero exits."""
+	parser = build_parser()
+	args = parser.parse_args(argv)
+	try:
+		if args.cmd == "ingest":
+			if args.clipboard == bool(args.source):
+				parser.error("Choose exactly one input: a file path or --clipboard.")
+			name, raw_text = extract_source(args.source, args.clipboard)
+			if len(raw_text.strip()) < 10:
+				raise ValueError(f"Not enough readable text was extracted from {name}.")
+			output = build_and_audit_md(name, raw_text)
+			print(f"[SAVED] {output}")
+			return 0
 
-	args = parser.parse_args()
-	if args.cmd == "ingest":
-		name, raw = extract_source(args.source, args.clipboard)
-		out = build_and_audit_md(name, raw)
-		print(f"[SAVED] {out}")
-	elif args.cmd == "ask":
-		q = listen_voice() if args.voice else (args.question or "")
-		print(f"[Q] {q}")
-		answer_from_md(args.md_file, q, speak=args.speak)
+		question = listen_voice() if args.voice else (args.question or "")
+		if not question.strip():
+			parser.error("Provide a question or use --voice.")
+		answer_from_md(args.md_file, question, speak=args.speak)
+		return 0
+	except (OSError, ValueError, RuntimeError, ImportError) as exc:
+		print(f"[ERROR] {exc}", file=sys.stderr)
+		return 1
+
+
+if __name__ == "__main__":
+	raise SystemExit(main())
