@@ -8,6 +8,35 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+
+# ANSI Colors
+RED		= "\033[91m"
+BLUE	= "\033[94m"
+MAGENTA	= "\033[95m"
+CYAN	= "\033[96m"
+YELLOW	= "\033[93m"
+GREEN	= "\033[92m"
+RESET	= "\033[0m"
+
+
+
+# TTS Text Clean Up
+_TTS_UNIT_MAP = [
+	(r"(?<=\d)\s*mV\b", " millivolts"),
+	(r"(?<=\d)\s*kV\b", " kilovolts"),
+	(r"(?<=\d)\s*V\b", " volts"),
+	(r"(?<=\d)\s*mA\b", " milliamps"),
+	(r"(?<=\d)\s*A\b", " amps"),
+	(r"(?<=\d)\s*kΩ\b|\b(?<=\d)\s*kOhm\b", " kilohms"),
+	(r"(?<=\d)\s*Ω\b|\b(?<=\d)\s*Ohm\b", " ohms"),
+	(r"(?<=\d)\s*MHz\b", " megahertz"),
+	(r"(?<=\d)\s*kHz\b", " kilohertz"),
+	(r"(?<=\d)\s*Hz\b", " hertz"),
+	(r"\s*p\.\s*(\d+)", r", page \1"),  # Turns " (p. 1)" into ", (page 1)"
+]
+
+
+# Configs
 WORK_DIR = Path(__file__).resolve().parent
 INPUT_DIR = WORK_DIR / "inputs"
 OUT_DIR = WORK_DIR / "specs_md"
@@ -46,7 +75,11 @@ def _clipboard_content() -> tuple[str, str]:
 
 
 def _copy_input(source: str | os.PathLike[str]) -> Path:
-	"""Copy external inputs into the project input folder while preserving their names."""
+	"""
+	Copy external inputs into the project input folder while preserving their names.
+	This is only ever run when spec_tool.py is run as a main.py
+	Otherwise, it only returns the path 
+	"""
 	path = Path(source).expanduser().resolve()
 	if not path.is_file():
 		raise FileNotFoundError(f"Input file does not exist: {path}")
@@ -54,6 +87,7 @@ def _copy_input(source: str | os.PathLike[str]) -> Path:
 		raise ValueError(f"Unsupported input type: {path.suffix or '(no extension)'}")
 
 	try:
+		# Function always ends here when called via spec_agent.py
 		path.relative_to(INPUT_DIR.resolve())
 		return path
 	except ValueError:
@@ -70,6 +104,8 @@ def _copy_input(source: str | os.PathLike[str]) -> Path:
 
 def extract_source(source: str | None, from_clipboard: bool) -> tuple[str, str]:
 	"""Extract text from a supported input and keep a workspace copy of the source."""
+	
+	# Check whether source exists or is from the clipboard
 	if from_clipboard:
 		return _clipboard_content()
 	if source is None:
@@ -77,20 +113,30 @@ def extract_source(source: str | None, from_clipboard: bool) -> tuple[str, str]:
 
 	path = _copy_input(source)
 	extension = path.suffix.lower()
+	
+	# If file is an image, run OCR
 	if extension in {".png", ".jpg", ".jpeg", ".bmp", ".webp"}:
 		from rapidocr_onnxruntime import RapidOCR
-
+		print(f"{YELLOW}Reading OCR{RESET}", flush=True)
 		result, _ = RapidOCR()(str(path))
 		text = "\n".join(line[1] for line in result) if result else ""
+	
+	# If file is a PDF, run PDFReader
 	elif extension == ".pdf":
 		from pypdf import PdfReader
+		from tqdm import tqdm
 
+		reader = PdfReader(str(path))
 		pages = []
-		for page_number, page in enumerate(PdfReader(str(path)).pages, start=1):
-			# Explicit page labels travel with the text into extraction and citation prompts.
-			page_text = (page.extract_text() or "").strip()
-			pages.append(f"[Page {page_number}]\n{page_text}")
+		with tqdm(total=len(reader.pages), desc=f"Reading {path.name}", unit="page") as bar:
+			for page_number, page in enumerate(PdfReader(str(path)).pages, start=1):
+				# Explicit page labels travel with the text into extraction and citation prompts.
+				page_text = (page.extract_text() or "").strip()
+				pages.append(f"[Page {page_number}]\n{page_text}")
+				bar.update(1)
 		text = "\n\n".join(pages)
+	
+	# Otherwise, read the file as a .txt
 	else:
 		text = path.read_text(encoding="utf-8", errors="replace")
 
@@ -177,7 +223,7 @@ def _chat(messages: list[dict[str, str]]) -> str:
 	import ollama
 
 	try:
-		response = ollama.chat(model=LLM_MODEL, messages=messages)
+		response = ollama.chat(model=LLM_MODEL, messages=messages, options={"num_ctx": 8192, "temperature": 0.1})
 	except Exception as exc:
 		raise RuntimeError(
 			f"Could not use Ollama model {LLM_MODEL!r}. Start Ollama and ensure the model "
@@ -224,6 +270,7 @@ def build_and_audit_md(source_name: str, raw_text: str) -> str:
 		raise ValueError("The source contains no readable text.")
 	detected_language, normalized_text = _normalize_language(raw_text)
 
+	# Edit system prompts for answering HERE
 	draft_prompt = (
 		"Extract technical datasheet facts as Markdown using exactly these headings: "
 		"'## 1. CRITICAL Constraints (Safety, Absolute Maximums, Hard Limits)', "
@@ -249,41 +296,45 @@ def build_and_audit_md(source_name: str, raw_text: str) -> str:
 	merged = {key: [] for key in ("critical", "high", "medium", "audit")}
 	chunks = split_source_text(normalized_text)
 	audit_status = "PASS"
-	for chunk_number, chunk in enumerate(chunks, start=1):
-		draft = _chat([
-			{"role": "system", "content": draft_prompt},
-			{"role": "user", "content": f"Source: {source_name}\n\n{chunk}"},
-		])
-		audited = _chat([
-			{"role": "system", "content": audit_prompt},
-			{"role": "user", "content": f"ORIGINAL:\n{chunk}\n\nDRAFT:\n{draft}"},
-		])
-		draft_sections = _extract_section_bodies(draft)
-		audited_sections = _extract_section_bodies(audited)
-		required_sections = ("critical", "high", "medium")
-		audit_incomplete = not all(audited_sections[section] for section in required_sections)
-		if audit_incomplete:
-			# Keep useful extracted facts, but mark the missing audit response explicitly.
-			audit_status = "AUDIT_INCOMPLETE"
-			chosen_sections = draft_sections
-		else:
-			chosen_sections = audited_sections
-		if audit_status != "AUDIT_INCOMPLETE" and re.search(
-			r"\bFIXED_OMISSIONS\b", audited, flags=re.IGNORECASE
-		):
-			audit_status = "FIXED_OMISSIONS"
-		page_match = re.match(r"^\[Page (\d+)\]", chunk)
-		citation = f"(p. {page_match.group(1)})" if page_match else f"(source: {source_name})"
-		if audit_incomplete:
+
+	from tqdm import tqdm
+	with tqdm(total=len(chunks), desc=f"Writing {source_name}'s markdown transcript", unit="chunk") as bar:
+		for chunk_number, chunk in enumerate(chunks, start=1):
+			draft = _chat([
+				{"role": "system", "content": draft_prompt},
+				{"role": "user", "content": f"Source: {source_name}\n\n{chunk}"},
+			])
+			audited = _chat([
+				{"role": "system", "content": audit_prompt},
+				{"role": "user", "content": f"ORIGINAL:\n{chunk}\n\nDRAFT:\n{draft}"},
+			])
+			draft_sections = _extract_section_bodies(draft)
+			audited_sections = _extract_section_bodies(audited)
+			required_sections = ("critical", "high", "medium")
+			audit_incomplete = not all(audited_sections[section] for section in required_sections)
+			if audit_incomplete:
+				# Keep useful extracted facts, but mark the missing audit response explicitly.
+				audit_status = "AUDIT_INCOMPLETE"
+				chosen_sections = draft_sections
+			else:
+				chosen_sections = audited_sections
+			if audit_status != "AUDIT_INCOMPLETE" and re.search(
+				r"\bFIXED_OMISSIONS\b", audited, flags=re.IGNORECASE
+			):
+				audit_status = "FIXED_OMISSIONS"
+			page_match = re.match(r"^\[Page (\d+)\]", chunk)
+			citation = f"(p. {page_match.group(1)})" if page_match else f"(source: {source_name})"
+			if audit_incomplete:
+				merged["audit"].append(
+					f"- Audit response omitted summary sections; retained the draft for source verification. {citation}"
+				)
+			for section, lines in chosen_sections.items():
+				if lines:
+					merged[section].extend(_apply_source_citation(lines, citation))
 			merged["audit"].append(
-				f"- Audit response omitted summary sections; retained the draft for source verification. {citation}"
+				f"- Checked source excerpt {chunk_number} of {len(chunks)}. {citation}"
 			)
-		for section, lines in chosen_sections.items():
-			if lines:
-				merged[section].extend(_apply_source_citation(lines, citation))
-		merged["audit"].append(
-			f"- Checked source excerpt {chunk_number} of {len(chunks)}. {citation}"
-		)
+			bar.update(1)
 
 	headings = (
 		("critical", "## 1. CRITICAL Constraints (Safety, Absolute Maximums, Hard Limits)"),
@@ -312,7 +363,7 @@ def listen_voice(seconds: int = 5, sr: int = 16000) -> str:
 	import sounddevice as sd
 	from faster_whisper import WhisperModel
 
-	print(f"[MIC] Recording for {seconds}s...")
+	print(f"{YELLOW}[MIC] Recording for {seconds}s...{RESET}")
 	audio = sd.rec(int(seconds * sr), samplerate=sr, channels=1, dtype="float32")
 	sd.wait()
 	WHISPER_MODEL_DIR.mkdir(parents=True, exist_ok=True)
@@ -349,6 +400,30 @@ def speak_answer(text: str) -> None:
 	sd.wait()
 
 
+def _clean_reply(text: str) -> str:
+	# Remove bold/italic asterisks and leading markdown bullets/headers
+	text = re.sub(r"\*{1,2}([^*]+)\*{1,2}", r"\1", text)
+	text = re.sub(r"^\s*[#*-]+\s+", "", text, flags=re.MULTILINE)
+	return text.strip()
+
+
+def _format_and_strip(raw_reply: str) -> tuple[str, str]:
+	plain = _clean_reply(raw_reply)
+	# Plain version for TTS (no tags, no ANSI)
+	tts_text = re.sub(r"\[/?(?:VAR|WARN|VAL)\]", "", plain)
+
+	# Turn units into spoken version (V -> Volts)
+	for pattern, replacement in _TTS_UNIT_MAP:
+		tts_text = re.sub(pattern, replacement, tts_text)
+
+	# Colored version for terminal
+	colored = plain
+	colored = re.sub(r"\[VAR\](.*?)\[/VAR\]", rf"{YELLOW}\1{RESET}", colored)
+	colored = re.sub(r"\[WARN\](.*?)\[/WARN\]", rf"{RED}\1{RESET}", colored)
+	colored = re.sub(r"\[VAL\](.*?)\[/VAL\]", rf"{GREEN}\1{RESET}", colored)
+	return colored, tts_text
+
+
 def answer_from_md(md_path: str, question: str, speak: bool = False) -> str:
 	"""Answer a question using one generated Markdown datasheet summary."""
 	path = Path(md_path).expanduser().resolve()
@@ -360,20 +435,44 @@ def answer_from_md(md_path: str, question: str, speak: bool = False) -> str:
 	if not question.strip():
 		raise ValueError("A question is required.")
 
-	reply = _chat([
+	# Edit system prompt for answering HERE
+	system_prompt = (
+		"You are a concise hardware datasheet voice assistant. Answer strictly from the SPEC SHEET.\n"
+		"Rules:\n"
+		"1. Start with the direct answer in sentence 1. If the asked value is missing, immediately state "
+		"'The spec sheet does not state [metric].' and mention at most 1-2 closely related limits.\n"
+		"2. Keep the entire reply under short sentences. Never add filler intros ('Based on the provided...'), "
+		"speculation about part-number typos, or closing advice ('refer to the datasheet').\n"
+		"3. Write plain sentences only—no bullet lists, line breaks, #, or *.\n"
+		"4. Always provide the page citation of a fact.\n"
+		"5. Wrap EVERY metric name in [VAR]...[/VAR], EVERY danger/max limit in [WARN]...[/WARN], and EVERY normal number/unit in [VAL]...[/VAL] without failure.\n\n"
+		"Example 1 (found):\n"
+		"The [VAR]maximum drain-source voltage[/VAR] is [WARN]10 V[/WARN] and the [VAR]maximum current[/VAR] is [WARN]25 A[/WARN] (p. 1).\n\n"
+		"Example 2 (missing):\n"
+		"The spec sheet does not state the [VAR]maximum output voltage[/VAR]. The closest limits listed are a [VAR]maximum D-S voltage[/VAR]"
+		" of [WARN]10 V[/WARN] (p. 5) and a [VAR]switching frequency[/VAR] of [VAL]500 kHz[/VAL] (p. 9).\n"
+	)
+
+	# LLM processing
+	raw_reply = _chat([
 		{
 			"role": "system",
-			"content": (
-				"Answer only from the provided Markdown spec sheet. Include the relevant source "
-				"page citation when available. State clearly if the answer is not in the sheet."
-			),
+			"content": system_prompt,
 		},
-		{"role": "user", "content": f"SPEC SHEET:\n{md_content}\n\nQUESTION:\n{question}"},
+		{
+			"role": "user",
+			"content": f"""
+				SPEC SHEET:\n{md_content}\n\nQUESTION:\n{question}.\n
+				Format your answer using [VAR]...[/VAR], [WARN]...[/WARN], and [VAL]...[/VAL] tags and page citations precisely like the examples.\n
+				Keep it short, straight to the values and/or confirmation.
+			"""
+		},
 	])
-	print(f"\n{reply}\n")
+	colored_reply, tts_reply = _format_and_strip(raw_reply)
+	print(f"\n{CYAN}[AGENT]{RESET} {colored_reply}\n")
 	if speak:
-		speak_answer(reply)
-	return reply
+		speak_answer(tts_reply)
+	return tts_reply
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -413,7 +512,7 @@ def main(argv: list[str] | None = None) -> int:
 			if len(raw_text.strip()) < 10:
 				raise ValueError(f"Not enough readable text was extracted from {name}.")
 			output = build_and_audit_md(name, raw_text)
-			print(f"[SAVED] {output}")
+			print(f"{BLUE}[SAVED] {output}{RESET}")
 			return 0
 
 		question = listen_voice() if args.voice else (args.question or "")
@@ -422,7 +521,7 @@ def main(argv: list[str] | None = None) -> int:
 		answer_from_md(args.md_file, question, speak=args.speak)
 		return 0
 	except (OSError, ValueError, RuntimeError, ImportError) as exc:
-		print(f"[ERROR] {exc}", file=sys.stderr)
+		print(f"{RED}[ERROR] {exc}{RESET}", file=sys.stderr)
 		return 1
 
 

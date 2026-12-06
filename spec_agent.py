@@ -2,6 +2,7 @@ import json
 import math
 import os
 import re
+from collections import deque
 from pathlib import Path
 import numpy as np
 import sounddevice as sd
@@ -10,11 +11,24 @@ import ollama
 
 import spec_tool
 
+# ANSI Colors
+RED		= "\033[91m"
+BLUE	= "\033[94m"
+MAGENTA	= "\033[95m"
+CYAN	= "\033[96m"
+YELLOW	= "\033[93m"
+GREEN	= "\033[92m"
+RESET	= "\033[0m"
+
+
 # Configs
 CALLOUT = "computer"  # Say this before your command.
 LLM_MODEL = spec_tool.LLM_MODEL
+WHISPER_MODEL = "small"
+WHISPER_DEVICE = "cuda"
+WHISPER_COMPUTE_TYPE = "int8_float16"
+WHISPER_MODEL_DIR = Path(__file__).resolve().parent / "whisper_models"
 SR = 16000
-CHUNK_SEC = 6.0
 FOLLOWUP_CHUNK_SEC = 6.0
 CONFIRMATION_CHUNK_SEC = 5.0
 CLARIFICATION_CHUNK_SEC = 5.0
@@ -24,28 +38,122 @@ MIN_INTENT_CONFIDENCE = 0.75
 MAX_CONFIRMATION_ATTEMPTS = 2
 MAX_CLARIFICATION_TURNS = 2
 RMS_THRESHOLD = 0.015  # tune to your mic/room noise floor
+PRE_ROLL_SEC = 1.5
+FRAME_SEC = 0.2
+SILENCE_STOP_SEC = 0.5
+MAX_UTTERANCE_SEC = 15.0
+VAD_FILTER = False  # The streaming recorder already detects speech and trims silence.
 whisper: WhisperModel | None = None
 
 
-def record_chunk(seconds: float = CHUNK_SEC) -> np.ndarray:
-	audio = sd.rec(int(seconds * SR), samplerate=SR, channels=1, dtype="float32")
-	sd.wait()
-	return audio.flatten()
+# Functions and Processes
+def rms_level(audio: np.ndarray) -> float:
+	"""Compute RMS energy without allocating a temporary squared-audio array."""
+	if audio.size == 0:
+		return 0.0
+	return float(np.sqrt(np.dot(audio, audio) / audio.size))
 
 
-def transcribe(audio: np.ndarray) -> str:
+def record_utterance(
+	threshold: float = RMS_THRESHOLD,
+	pre_roll_sec: float = PRE_ROLL_SEC,
+	silence_stop_sec: float = SILENCE_STOP_SEC,
+	max_sec: float = MAX_UTTERANCE_SEC,
+) -> np.ndarray:
+	"""Wait for speech onset, retain a short pre-roll, and stop after trailing silence."""
+	frame_samples = int(FRAME_SEC * SR)
+	pre_roll_frames = max(1, int(pre_roll_sec / FRAME_SEC))
+	stop_frames = max(1, math.ceil(silence_stop_sec / FRAME_SEC))
+	max_frames = max(1, math.ceil(max_sec / FRAME_SEC))
+
+	ring: deque[np.ndarray] = deque(maxlen=pre_roll_frames)
+	captured: list[np.ndarray] = []
+	speaking = False
+	silent_streak = 0
+	frames_before_speech = 0
+
+	with sd.InputStream(samplerate=SR, channels=1, dtype="float32", blocksize=frame_samples) as stream:
+		while True:
+			if not speaking and frames_before_speech >= max_frames:
+				break
+			frame, _ = stream.read(frame_samples)
+			mono = frame.reshape(-1)
+			rms = rms_level(mono)
+
+			if not speaking:
+				ring.append(mono)
+				frames_before_speech += 1
+				if rms >= threshold:
+					print(f"{YELLOW}[REC] Speech detected, recording...{RESET}", flush=True)
+					speaking = True
+					captured.extend(ring)
+					ring.clear()
+			else:
+				captured.append(mono)
+				if rms < threshold:
+					silent_streak += 1
+					if silent_streak >= stop_frames:
+						print(f"{YELLOW}[REC] Silence detected, finished utterance.{RESET}", flush=True)
+						break
+				else:
+					silent_streak = 0
+
+				if len(captured) >= max_frames:
+					break
+
+	return np.concatenate(captured) if captured else np.empty(0, dtype=np.float32)
+
+
+def trim_edge_silence(audio: np.ndarray, threshold: float = RMS_THRESHOLD) -> np.ndarray:
+	"""Trim only leading and trailing low-energy frames so mid-sentence pauses stay intact."""
+	frame_len = int(FRAME_SEC * SR)
+	if len(audio) < frame_len:
+		return audio
+
+	n_frames = len(audio) // frame_len
+	frames = audio[: n_frames * frame_len].reshape(n_frames, frame_len)
+	frame_rms = np.sqrt(np.mean(np.square(frames), axis=1))
+	active_indices = np.flatnonzero(frame_rms >= threshold)
+	if active_indices.size == 0:
+		return audio
+
+	start_idx = max(0, int(active_indices[0]) - 1)
+	end_idx = min(n_frames, int(active_indices[-1]) + 2)
+	return audio[start_idx * frame_len : end_idx * frame_len]
+
+
+def load_whisper_model() -> WhisperModel:
+	"""Load the model once so later utterances avoid model initialization latency."""
 	global whisper
 	if whisper is None:
 		# Keep the speech model cache in the project working directory.
-		spec_tool.WHISPER_MODEL_DIR.mkdir(parents=True, exist_ok=True)
+		WHISPER_MODEL_DIR.mkdir(parents=True, exist_ok=True)
 		whisper = WhisperModel(
-			"tiny",
-			device="cpu",
-			compute_type="int8",
-			download_root=str(spec_tool.WHISPER_MODEL_DIR),
+			WHISPER_MODEL,
+			device=WHISPER_DEVICE,
+			compute_type=WHISPER_COMPUTE_TYPE,
+			download_root=str(WHISPER_MODEL_DIR),
 		)
-	segments, _ = whisper.transcribe(audio, beam_size=1)
-	return " ".join(s.text.strip() for s in segments).strip()
+	return whisper
+
+
+def transcribe(audio: np.ndarray) -> str:
+	"""Turns an array of words into a string"""
+	if audio.size == 0:
+		return ""
+	cleaned = trim_edge_silence(audio)
+	segments, _ = load_whisper_model().transcribe(
+		cleaned,
+		beam_size=1,
+		language="en",
+		condition_on_previous_text=False,
+		without_timestamps=True,
+		vad_filter=VAD_FILTER,
+	)
+	print(f"{YELLOW}[WHISPER] Transcribing ({cleaned.size / SR:.1f}s)...{RESET}", flush=True)
+	transcript = " ".join(s.text.strip() for s in segments).strip()
+	print(f"{GREEN}[HEARD]{RESET} {transcript!r}", flush=True)
+	return transcript
 
 
 def list_specs(folder: str | None = None) -> list[str]:
@@ -81,8 +189,9 @@ def route_command(
 	if not utterance.strip():
 		return clarify("I didn't hear a request. What would you like me to do?")
 
+	# Edit System Prompt for command recognition HERE
 	system_prompt = (
-		"You understand natural spoken requests for a local datasheet assistant. Infer what the "
+		"You understand natural spoken requests as a local datasheet assistant. Infer what the "
 		"user means from ordinary conversational language, not just fixed commands. Common intents "
 		"include processing/reading/summarizing a file or clipboard, and asking a question about a "
 		"processed datasheet. If the intent, file, or datasheet is ambiguous or missing, ask one "
@@ -154,12 +263,13 @@ def clarify_command(utterance: str, available_specs: list[str], available_inputs
 	"""Ask and listen for brief follow-ups instead of requiring the wake phrase again."""
 	context: list[dict[str, str]] = []
 	plan = route_command(utterance, available_specs, available_inputs)
+	
 	for _ in range(MAX_CLARIFICATION_TURNS):
 		if plan.get("action") != "clarify":
 			return plan
 		question = plan.get("message", "Could you clarify what you would like me to do?")
 		communicate(question)
-		reply = transcribe(record_chunk(CLARIFICATION_CHUNK_SEC))
+		reply = transcribe(record_utterance(max_sec=CLARIFICATION_CHUNK_SEC))
 		if not reply.strip():
 			communicate("I didn't hear a reply, so I won't take any action.")
 			return {"action": "clarify", "message": question}
@@ -172,12 +282,18 @@ def clarify_command(utterance: str, available_specs: list[str], available_inputs
 
 def communicate(message: str) -> None:
 	"""Show and, when enabled, speak a short interaction response."""
-	print(f"[AGENT] {message}")
+	# Print it out
+	print(f"{CYAN}[AGENT]{RESET} {message}")
 	if SPEAK_RESPONSES:
 		try:
+			# Clean up styling (ANSI color codes)
+			ANSI_ESCAPE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+			message = ANSI_ESCAPE.sub("", message)
+
+			# TTS
 			spec_tool.speak_answer(message)
 		except Exception as exc:
-			print(f"[SPEECH ERROR] {type(exc).__name__}: {exc}")
+			print(f"{RED}[SPEECH ERROR] {type(exc).__name__}: {exc}{RESET}")
 
 
 def confirmation_prompt(plan: dict) -> str:
@@ -185,15 +301,15 @@ def confirmation_prompt(plan: dict) -> str:
 	action = plan.get("action")
 	if action == "ingest_file":
 		item = os.path.basename(plan["path"])
-		return f"I heard you ask me to process {item}. Should I go ahead?"
+		return f"I heard you ask me to process {CYAN}{item}{RESET}. {YELLOW}Should I go ahead?{RESET}"
 	if action == "ingest_clipboard":
-		return "I heard you ask me to process the clipboard. Should I go ahead?"
+		return f"I heard you ask me to process the {CYAN}clipboard{RESET}. {YELLOW}Should I go ahead?{RESET}"
 	if action == "ask_spec":
 		item = os.path.basename(plan["md_file"])
 		question = plan["question"].strip()
 		if len(question) > 80:
 			question = question[:77].rsplit(" ", 1)[0] + "..."
-		return f"I heard your question about {Path(item).stem}: {question}. Should I answer it?"
+		return f"I heard your question about {CYAN}{Path(item).stem}:{BLUE} {question}{RESET}. {YELLOW}Should I answer it?{RESET}"
 	return "Should I go ahead with that?"
 
 
@@ -215,7 +331,7 @@ def confirm_plan(plan: dict) -> bool:
 
 	communicate(confirmation_prompt(plan))
 	for attempt in range(MAX_CONFIRMATION_ATTEMPTS):
-		response = transcribe(record_chunk(CONFIRMATION_CHUNK_SEC))
+		response = transcribe(record_utterance(max_sec=CONFIRMATION_CHUNK_SEC))
 		confirmed = parse_confirmation(response)
 		if confirmed is True:
 			return True
@@ -229,17 +345,25 @@ def confirm_plan(plan: dict) -> bool:
 
 
 def run_plan(plan: dict):
+	"""Runs the plan after several steps of clarification"""
+	# Getting the action/command that's called
 	act = plan.get("action")
+
+	# Ingesting a file to generate a .md
 	if act == "ingest_file" and plan.get("path"):
 		if os.path.realpath(plan["path"]) not in {os.path.realpath(path) for path in list_inputs()}:
 			raise ValueError("The requested input is not in the workspace inputs folder.")
 		name, raw = spec_tool.extract_source(plan["path"], from_clipboard=False)
 		out = spec_tool.build_and_audit_md(name, raw)
 		communicate(f"Done. The summary for {Path(out).stem} is saved in the specs_md folder.")
+
+	# Ingesting a clipboard to generate a .md
 	elif act == "ingest_clipboard":
 		name, raw = spec_tool.extract_source(None, from_clipboard=True)
 		out = spec_tool.build_and_audit_md(name, raw)
 		communicate(f"Done. The summary for {Path(out).stem} is saved in the specs_md folder.")
+
+	# Reading a .md to answer a User's question
 	elif act == "ask_spec" and plan.get("md_file") and plan.get("question"):
 		if os.path.realpath(plan["md_file"]) not in {
 			os.path.realpath(path) for path in list_specs(str(spec_tool.OUT_DIR))
@@ -250,56 +374,75 @@ def run_plan(plan: dict):
 			plan["question"],
 			speak=SPEAK_RESPONSES,
 		)
+
+	# Asking for clarification
 	elif act == "clarify":
 		communicate(plan.get("message", "Could you say whether you want to process a file or ask a question?"))
+	
+	# Programmer somehow fed unknown commands
 	else:
 		raise ValueError("The command router returned an unsupported or incomplete action.")
 
 
 # Main
 def main():
-	print(f"[LISTENING] Say '{CALLOUT} ...' (Ctrl+C to stop)")
+	# Initializing the models
+	print(f"{BLUE}[INIT] Loading Whisper '{WHISPER_MODEL}' model...{RESET}")
+	load_whisper_model()
+	print(f"{YELLOW}[LISTENING] Say '{CALLOUT} ...' (Ctrl+C to stop){RESET}")
 	try:
 		while True:
-			chunk = record_chunk()
-			rms = float(np.sqrt(np.mean(chunk ** 2)))
-			if rms < RMS_THRESHOLD:
+			# Wait for and record Audio input
+			audio = record_utterance()
+			if audio.size == 0:
 				continue
-
-			heard = transcribe(chunk)
+			
+			# If audio input exists, transcribe
+			heard = transcribe(audio)
 			if not heard:
 				continue
 
+			# Match to find the CALLOUT 
 			match = re.search(rf"\b{re.escape(CALLOUT)}\b[,:\s]*(.*)", heard, flags=re.IGNORECASE)
 			if not match:
+				print(f"{MAGENTA}[SKIP] Callout {CALLOUT!r} not found in transcript.{RESET}", flush=True)
 				continue
-
 			command_text = match.group(1).strip()
-			# Listen again when the callout arrives at the end of an audio chunk.
+
+			# Fallback for when command is not heard properly
 			if len(command_text.split()) < 2:
-				print("[CALLOUT DETECTED] Listening for command...")
-				extra = transcribe(record_chunk(FOLLOWUP_CHUNK_SEC))
+				print(f"{BLUE}[CALLOUT DETECTED] Listening for command...{RESET}")
+				extra = transcribe(record_utterance(max_sec=FOLLOWUP_CHUNK_SEC))
 				command_text = f"{command_text} {extra}".strip()
 
+			# Command not detected. Repeating the loop from Start
 			if not command_text:
-				print("[CLARIFY] Please repeat the command after the callout.")
+				print(f"{MAGENTA}[CLARIFY] Please repeat the command after the callout.{RESET}")
 				continue
-			print(f"[CMD] {command_text}")
+			print(f"{BLUE}[CMD] {command_text}{RESET}")
+
+
 			try:
+				# Process the command
 				plan = clarify_command(command_text, list_specs(str(spec_tool.OUT_DIR)), list_inputs())
-				print(f"[PLAN] {plan}")
+				print(f"{BLUE}[PLAN] {plan}{RESET}")
+				
+				# Continue loop if the Plan needs Clarification or is Not confirmed
 				if plan.get("action") == "clarify":
 					continue
 				if not confirm_plan(plan):
 					continue
+
+				# Execute plan
 				run_plan(plan)
+
 			except Exception as exc:
 				# Report command failures and keep the always-on listener available.
-				print(f"[ERROR] {type(exc).__name__}: {exc}")
+				print(f"{RED}[ERROR] {type(exc).__name__}: {exc}{RESET}")
 				communicate("Sorry, I couldn't complete that. Please try again.")
 	except KeyboardInterrupt:
 		sd.stop()
-		print("\n[EXIT] Stopped listening.")
+		print(f"\n{GREEN}[EXIT] Stopped listening.{RESET}")
 
 
 if __name__ == "__main__":

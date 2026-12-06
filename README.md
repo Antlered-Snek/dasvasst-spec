@@ -2,14 +2,15 @@
 
 The project has two entry points:
 
-- `spec_agent.py` listens for the wake phrase **“hey spec”** and routes voice commands.
+- `spec_agent.py` listens for the configured wake phrase (default: **“computer”**) and routes voice commands.
 - `spec_tool.py` ingests files or answers questions directly from a terminal.
 
 Voice-agent settings are at the top of `spec_agent.py`. By default, commands require a
-spoken yes/no confirmation, responses are spoken aloud, and recordings use six-second
-chunks. Adjust `CONFIRM_ACTIONS`, `SPEAK_RESPONSES`, `CHUNK_SEC`, and
-`FOLLOWUP_CHUNK_SEC` there to change those behaviors. Unclear requests prompt for
-clarification and listen for a follow-up rather than running an action.
+spoken yes/no confirmation and responses are spoken aloud. The agent records until
+trailing silence, with a 15-second maximum utterance by default. Adjust
+`CONFIRM_ACTIONS`, `SPEAK_RESPONSES`, `MAX_UTTERANCE_SEC`, `PRE_ROLL_SEC`,
+`FRAME_SEC`, and `SILENCE_STOP_SEC` there to change those behaviors. Unclear requests
+prompt for clarification and listen for a follow-up rather than running an action.
 
 ## Setup
 
@@ -40,8 +41,8 @@ python3 spec_agent.py
 Supported input types are PDF, common image formats, TXT, Markdown, and LOG.
 Files passed from elsewhere are copied into `inputs/`. Generated summaries are
 written to `specs_md/`; both directories live beside the scripts, independent of
-the current terminal directory. Voice transcription models are cached in
-`models/whisper/`. PDF page numbers are retained for citations.
+the current terminal directory. `spec_agent.py` caches Whisper in `whisper_models/`.
+PDF page numbers are retained for citations.
 
 The local model must be running in Ollama before ingestion or question answering.
 Scanned PDFs without selectable text currently need OCR'd images or text before

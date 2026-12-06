@@ -75,13 +75,13 @@ class VoiceInteractionTests(unittest.TestCase):
 		with (
 			patch.object(spec_agent, "CONFIRM_ACTIONS", True),
 			patch.object(spec_agent, "communicate"),
-			patch.object(spec_agent, "record_chunk", return_value=object()) as record,
+			patch.object(spec_agent, "record_utterance", return_value=object()) as record,
 			patch.object(spec_agent, "transcribe", return_value="yes"),
 		):
 			confirmed = spec_agent.confirm_plan(plan)
 
 		self.assertTrue(confirmed)
-		record.assert_called_once_with(spec_agent.CONFIRMATION_CHUNK_SEC)
+		record.assert_called_once_with(max_sec=spec_agent.CONFIRMATION_CHUNK_SEC)
 
 	def test_unclear_confirmation_does_not_execute(self):
 		plan = {"action": "ingest_clipboard"}
@@ -89,7 +89,7 @@ class VoiceInteractionTests(unittest.TestCase):
 			patch.object(spec_agent, "CONFIRM_ACTIONS", True),
 			patch.object(spec_agent, "MAX_CONFIRMATION_ATTEMPTS", 1),
 			patch.object(spec_agent, "communicate"),
-			patch.object(spec_agent, "record_chunk", return_value=object()),
+			patch.object(spec_agent, "record_utterance", return_value=object()),
 			patch.object(spec_agent, "transcribe", return_value="maybe"),
 		):
 			confirmed = spec_agent.confirm_plan(plan)
@@ -106,13 +106,13 @@ class VoiceInteractionTests(unittest.TestCase):
 		with (
 			patch.object(spec_agent, "route_command", side_effect=[first_plan, final_plan]) as route,
 			patch.object(spec_agent, "communicate"),
-			patch.object(spec_agent, "record_chunk", return_value=object()) as record,
+			patch.object(spec_agent, "record_utterance", return_value=object()) as record,
 			patch.object(spec_agent, "transcribe", return_value="The sensor PDF."),
 		):
 			result = spec_agent.clarify_command("Please process a datasheet", [], [final_plan["path"]])
 
 		self.assertEqual(result["action"], "ingest_file")
-		record.assert_called_once_with(spec_agent.CLARIFICATION_CHUNK_SEC)
+		record.assert_called_once_with(max_sec=spec_agent.CLARIFICATION_CHUNK_SEC)
 		self.assertEqual(route.call_args.args[3], [{"assistant": first_plan["message"], "user": "The sensor PDF."}])
 
 	def test_no_clarification_reply_returns_without_action(self):
@@ -123,7 +123,7 @@ class VoiceInteractionTests(unittest.TestCase):
 				return_value={"action": "clarify", "message": "Which file should I process?"},
 			),
 			patch.object(spec_agent, "communicate"),
-			patch.object(spec_agent, "record_chunk", return_value=object()),
+			patch.object(spec_agent, "record_utterance", return_value=object()),
 			patch.object(spec_agent, "transcribe", return_value=""),
 		):
 			result = spec_agent.clarify_command("Process a datasheet", [], [])
@@ -134,7 +134,7 @@ class VoiceInteractionTests(unittest.TestCase):
 		with (
 			patch.object(spec_agent, "CONFIRM_ACTIONS", False),
 			patch.object(spec_agent, "communicate") as communicate,
-			patch.object(spec_agent, "record_chunk") as record,
+			patch.object(spec_agent, "record_utterance") as record,
 		):
 			confirmed = spec_agent.confirm_plan({"action": "ingest_clipboard"})
 
