@@ -5,6 +5,7 @@ import time
 import hashlib
 import wave
 import io
+from pathlib import Path
 import numpy as np
 import sounddevice as sd
 import pyperclip
@@ -27,7 +28,7 @@ from piper import PiperVoice
 
 # Configs
 INBOX_DIR = "./inbox"
-VOICE_MODEL = "./voices/en_US-lessac-medium.onnx"
+VOICE_MODEL = str(Path(__file__).resolve().parent / "models" / "voices" / "en_US-lessac-medium.onnx")
 LLM_MODEL = "qwen2.5:3b"
 POLL_INTERVAL = 0.5
 

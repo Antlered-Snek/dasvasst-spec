@@ -1,4 +1,5 @@
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -8,6 +9,10 @@ import mic_test
 
 
 class AudioProcessingTests(unittest.TestCase):
+	def test_model_cache_is_under_workspace_models(self):
+		expected = Path(mic_test.__file__).resolve().parent / "models" / "whisper"
+		self.assertEqual(mic_test.WHISPER_MODEL_DIR, expected)
+
 	def test_rms_level_handles_empty_and_constant_audio(self):
 		self.assertEqual(mic_test.rms_level(np.empty(0, dtype=np.float32)), 0.0)
 		self.assertAlmostEqual(mic_test.rms_level(np.full(100, 0.5, dtype=np.float32)), 0.5)

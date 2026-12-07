@@ -41,7 +41,8 @@ python3 spec_agent.py
 Supported input types are PDF, common image formats, TXT, Markdown, and LOG.
 Files passed from elsewhere are copied into `inputs/`. Generated summaries are
 written to `specs_md/`; both directories live beside the scripts, independent of
-the current terminal directory. `spec_agent.py` caches Whisper in `whisper_models/`.
+the current terminal directory. Whisper caches and the bundled Piper voice are kept
+under `models/` (`models/whisper/` and `models/voices/`).
 PDF page numbers are retained for citations.
 
 The local model must be running in Ollama before ingestion or question answering.

@@ -17,7 +17,7 @@ FRAME_SEC = 0.2          # 200 ms polling frames
 SILENCE_STOP_SEC = 0.5   # Stop after this much trailing silence
 MAX_UTTERANCE_SEC = 15.0 # Hard cap so background hum never records forever
 VAD_FILTER = False       # The streaming recorder already detects speech and trims silence.
-WHISPER_MODEL_DIR = Path(__file__).resolve().parent / "whisper_models"
+WHISPER_MODEL_DIR = Path(__file__).resolve().parent / "models" / "whisper"
 whisper: WhisperModel | None = None
 
 

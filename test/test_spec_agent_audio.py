@@ -24,6 +24,11 @@ class FakeInputStream:
 
 
 class AgentAudioTests(unittest.TestCase):
+	def test_model_cache_paths_are_shared_under_models(self):
+		self.assertEqual(spec_agent.WHISPER_MODEL_DIR, spec_agent.spec_tool.WHISPER_MODEL_DIR)
+		self.assertEqual(spec_agent.WHISPER_MODEL_DIR, spec_agent.spec_tool.WORK_DIR / "models" / "whisper")
+		self.assertEqual(spec_agent.spec_tool.VOICE_MODEL.parent, spec_agent.spec_tool.WORK_DIR / "models" / "voices")
+
 	def test_record_utterance_captures_preroll_and_stops_after_silence(self):
 		frame_samples = int(spec_agent.FRAME_SEC * spec_agent.SR)
 		silence = np.zeros((frame_samples, 1), dtype=np.float32)
