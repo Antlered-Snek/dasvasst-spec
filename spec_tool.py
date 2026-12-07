@@ -1,6 +1,7 @@
 """Ingest datasheets into cited Markdown summaries and answer questions about them."""
 
 import argparse
+import math
 import os
 import re
 import shutil
@@ -228,8 +229,8 @@ def _chat(messages: list[dict[str, str]]) -> str:
 	import ollama
 
 	try:
-		# response = ollama.chat(model=LLM_MODEL, messages=messages, options={"num_ctx": 8192, "temperature": 0.1})
-		response = ollama.chat(model=LLM_MODEL, messages=messages, options={"temperature": 0.1})
+		response = ollama.chat(model=LLM_MODEL, messages=messages, options={"num_ctx": 8192, "temperature": 0.1})
+		# response = ollama.chat(model=LLM_MODEL, messages=messages, options={"temperature": 0.1})
 		# print(response["message"]["content"])
 	except Exception as exc:
 		raise RuntimeError(
@@ -437,6 +438,149 @@ def _format_and_strip(raw_reply: str) -> tuple[str, str]:
 	colored = re.sub(r"\[VAL\](.*?)\[/VAL\]", rf"{GREEN}\1{RESET}", colored)
 	return colored, tts_text
 
+
+def _search_markdown_context(markdown: str, question: str, max_chars: int = 12000) -> str:
+	"""Retrieve relevant Markdown passages with lexical, domain, and safety-aware ranking."""
+	if max_chars < 1:
+		raise ValueError("max_chars must be a positive integer.")
+	if len(markdown) <= max_chars:
+		return markdown
+
+	page_matches = list(re.finditer(
+		r"(?ms)^<\s*---\s*PAGE\s+(\d+)\s+START\s*---\s*>\s*(.*?)^<\s*---\s*PAGE\s+\1\s+END\s*---\s*>",
+		markdown,
+	))
+	if page_matches:
+		pages = [(int(match.group(1)), match.group(2)) for match in page_matches]
+	else:
+		pages = []
+		for section in re.split(r"(?m)(?=^\[Page \d+\]\s*$)", markdown):
+			page_match = re.match(r"(?m)^\[Page (\d+)\]\s*$", section)
+			page_number = int(page_match.group(1)) if page_match else None
+			body = section[page_match.end():] if page_match else section
+			if body.strip():
+				pages.append((page_number, body))
+		if not pages:
+			pages = [(None, markdown)]
+
+	chunks: list[tuple[int | None, str]] = []
+	for page_number, body in pages:
+		for block in re.split(r"\n\s*\n", body.strip()):
+			block = block.strip()
+			if not block:
+				continue
+			lines = block.splitlines()
+			if all(line.strip().startswith("|") and line.strip().endswith("|") for line in lines):
+				header_size = 2 if len(lines) > 1 and re.fullmatch(r"\|[\s:|-]+\|", lines[1].strip()) else 1
+				header = lines[:header_size]
+				rows = lines[header_size:]
+				for start in range(0, max(1, len(rows)), 8):
+					chunks.append((page_number, "\n".join(header + rows[start:start + 8])))
+			else:
+				chunks.extend((page_number, piece) for piece in _split_long_text(block, 1400))
+
+	if not chunks:
+		return markdown[:max_chars]
+
+	stop_words = {
+		"a", "an", "and", "are", "for", "from", "how", "is", "it", "of",
+		"on", "or", "the", "to", "what", "when", "where", "which", "with",
+	}
+	token_pattern = re.compile(r"[a-z]+|\d+(?:\.\d+)?")
+	query_terms = {
+		term for term in token_pattern.findall(question.casefold())
+		if term not in stop_words
+	}
+	aliases = {
+		"voltage": {"supply", "vdd", "vcc", "vin", "vout", "volt", "ovp", "uvlo"},
+		"current": {"amp", "amps", "ma", "ua", "current_sense"},
+		"temperature": {"temp", "thermal", "junction", "ambient"},
+		"power": {"watt", "watts", "dissipation"},
+		"maximum": {"max", "absolute", "rating", "ratings"},
+		"minimum": {"min"},
+		"safe": {"warning", "caution", "hazard", "limit"},
+		"protection": {"ovp", "ocp", "otp", "uvlo"},
+	}
+	weighted_terms = {term: 1.0 for term in query_terms}
+	for term in query_terms:
+		for alias in aliases.get(term, set()):
+			weighted_terms[alias] = max(weighted_terms.get(alias, 0.0), 0.35)
+
+	chunk_terms = [token_pattern.findall(text.casefold()) for _, text in chunks]
+	document_frequency: dict[str, int] = {}
+	for terms in chunk_terms:
+		for term in set(terms):
+			document_frequency[term] = document_frequency.get(term, 0) + 1
+	average_length = max(1.0, sum(map(len, chunk_terms)) / len(chunk_terms))
+	scores = []
+	safety_scores = []
+	safety_pattern = re.compile(
+		r"\b(?:absolute maximum|maximum ratings?|stress ratings?|recommended operating conditions|"
+		r"do not exceed|must not|warning|caution|hazard|permanent damage|over.?voltage|"
+		r"over.?current|over.?temperature|protection|shutdown)\b",
+		re.IGNORECASE,
+	)
+	for (_, text), terms in zip(chunks, chunk_terms):
+		frequencies: dict[str, int] = {}
+		for term in terms:
+			frequencies[term] = frequencies.get(term, 0) + 1
+		score = 0.0
+		for term, query_weight in weighted_terms.items():
+			frequency = frequencies.get(term, 0)
+			if not frequency:
+				continue
+			df = document_frequency[term]
+			inverse_frequency = math.log(1 + (len(chunks) - df + 0.5) / (df + 0.5))
+			length_norm = 1.2 * (0.25 + 0.75 * len(terms) / average_length)
+			score += query_weight * inverse_frequency * (frequency * 2.2) / (frequency + length_norm)
+		if question.casefold().strip() in text.casefold():
+			score += 3.0
+		safety_match = safety_pattern.search(text)
+		safety_score = 1.0 if safety_match else 0.0
+		if safety_match and re.search(
+			r"\b(?:absolute maximum|maximum ratings?|stress ratings?|do not exceed|permanent damage)\b",
+			text,
+			re.IGNORECASE,
+		):
+			safety_score += 2.0
+		scores.append(score + safety_score * 0.35)
+		safety_scores.append(safety_score)
+
+	relevant = [index for index in sorted(range(len(chunks)), key=lambda i: scores[i], reverse=True) if scores[index] > 0][:7]
+	safety = sorted(
+		(index for index, value in enumerate(safety_scores) if value > 0),
+		key=lambda index: (safety_scores[index], scores[index]),
+		reverse=True,
+	)[:3]
+	priority = list(dict.fromkeys(relevant + safety))
+	if not priority:
+		priority = [0]
+
+	selected: set[int] = set()
+	used_chars = 0
+	for index in priority:
+		group = {index}
+		if scores[index] > 0:
+			group.update(neighbor for neighbor in (index - 1, index + 1) if 0 <= neighbor < len(chunks))
+		additions = group - selected
+		added_chars = sum(len(chunks[item][1]) + (len(str(chunks[item][0])) + 10 if chunks[item][0] is not None else 0) for item in additions)
+		if used_chars + added_chars > max_chars:
+			additions = {index} if index not in selected else set()
+			added_chars = sum(
+				len(chunks[item][1]) + (len(str(chunks[item][0])) + 10 if chunks[item][0] is not None else 0)
+				for item in additions
+			)
+		if used_chars + added_chars <= max_chars:
+			selected.update(additions)
+			used_chars += added_chars
+
+	excerpts = []
+	for index in sorted(selected):
+		page_number, text = chunks[index]
+		excerpts.append(f"[Page {page_number}]\n{text}" if page_number is not None else text)
+	return "\n\n".join(excerpts)
+
+
 @yaspin(spinner=Spinners.dots, text="Answering Question", timer=True)
 def answer_from_md(md_path: str, question: str, speak: bool = False) -> str:
 	"""Answer a question using one generated Markdown datasheet summary."""
@@ -448,6 +592,7 @@ def answer_from_md(md_path: str, question: str, speak: bool = False) -> str:
 		raise ValueError(f"Markdown spec sheet is empty: {path}")
 	if not question.strip():
 		raise ValueError("A question is required.")
+	search_context = _search_markdown_context(md_content, question)
 
 	# Edit system prompt for answering HERE
 	system_prompt = (
@@ -476,7 +621,7 @@ def answer_from_md(md_path: str, question: str, speak: bool = False) -> str:
 		{
 			"role": "user",
 			"content": f"""
-				SPEC SHEET:\n{md_content}\n\nQUESTION:\n{question}.\n
+				SPEC SHEET:\n{search_context}\n\nQUESTION:\n{question}.\n
 				Format your answer using [VAR]...[/VAR], [WARN]...[/WARN], and [VAL]...[/VAL] tags and page citations precisely like the examples.\n
 				Keep it short, straight to the values and/or confirmation.
 			"""
