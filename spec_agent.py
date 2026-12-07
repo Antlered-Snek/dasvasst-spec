@@ -8,6 +8,8 @@ import numpy as np
 import sounddevice as sd
 from faster_whisper import WhisperModel
 import ollama
+from yaspin import yaspin
+from yaspin.spinners import Spinners
 
 import spec_tool
 
@@ -41,7 +43,7 @@ RMS_THRESHOLD = 0.015  # tune to your mic/room noise floor
 PRE_ROLL_SEC = 1.5
 FRAME_SEC = 0.2
 SILENCE_STOP_SEC = 0.5
-MAX_UTTERANCE_SEC = 15.0
+MAX_UTTERANCE_SEC = 7.0
 VAD_FILTER = False  # The streaming recorder already detects speech and trims silence.
 whisper: WhisperModel | None = None
 
@@ -53,7 +55,7 @@ def rms_level(audio: np.ndarray) -> float:
 		return 0.0
 	return float(np.sqrt(np.dot(audio, audio) / audio.size))
 
-
+@yaspin(spinner=Spinners.dots, text="Recording...", timer=True)
 def record_utterance(
 	threshold: float = RMS_THRESHOLD,
 	pre_roll_sec: float = PRE_ROLL_SEC,
@@ -84,7 +86,7 @@ def record_utterance(
 				ring.append(mono)
 				frames_before_speech += 1
 				if rms >= threshold:
-					print(f"{YELLOW}[REC] Speech detected, recording...{RESET}", flush=True)
+					# print(f"{YELLOW}[REC] Speech detected, recording...{RESET}", flush=True)
 					speaking = True
 					captured.extend(ring)
 					ring.clear()
@@ -93,7 +95,7 @@ def record_utterance(
 				if rms < threshold:
 					silent_streak += 1
 					if silent_streak >= stop_frames:
-						print(f"{YELLOW}[REC] Silence detected, finished utterance.{RESET}", flush=True)
+						# print(f"{YELLOW}[REC] Silence detected, finished utterance.{RESET}", flush=True)
 						break
 				else:
 					silent_streak = 0
@@ -136,7 +138,7 @@ def load_whisper_model() -> WhisperModel:
 		)
 	return whisper
 
-
+@yaspin(spinner=Spinners.dots, text="Transcribing Audio...", timer=True)
 def transcribe(audio: np.ndarray) -> str:
 	"""Turns an array of words into a string"""
 	if audio.size == 0:
@@ -150,8 +152,8 @@ def transcribe(audio: np.ndarray) -> str:
 		without_timestamps=True,
 		vad_filter=VAD_FILTER,
 	)
-	print(f"{YELLOW}[WHISPER] Transcribing ({cleaned.size / SR:.1f}s)...{RESET}", flush=True)
-	transcript = " ".join(s.text.strip() for s in segments).strip()
+	# print(f"{YELLOW}[WHISPER] Transcribing ({cleaned.size / SR:.1f}s)...{RESET}", flush=True)
+	transcript = " ".join(s.text.strip() for s in list(segments)).strip()
 	print(f"{GREEN}[HEARD]{RESET} {transcript!r}", flush=True)
 	return transcript
 

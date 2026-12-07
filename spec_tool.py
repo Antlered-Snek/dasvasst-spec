@@ -7,7 +7,8 @@ import shutil
 import sys
 from datetime import datetime
 from pathlib import Path
-
+from yaspin import yaspin
+from yaspin.spinners import Spinners
 
 # ANSI Colors
 RED		= "\033[91m"
@@ -42,7 +43,8 @@ INPUT_DIR = WORK_DIR / "inputs"
 OUT_DIR = WORK_DIR / "specs_md"
 WHISPER_MODEL_DIR = WORK_DIR / "models" / "whisper"
 VOICE_MODEL = WORK_DIR / "voices" / "en_US-lessac-medium.onnx"
-LLM_MODEL = os.environ.get("DATASHEET_LLM_MODEL", "qwen2.5:3b")
+# LLM_MODEL = os.environ.get("DATASHEET_LLM_MODEL", "qwen2.5:3b")
+LLM_MODEL = os.environ.get("DATASHEET_LLM_MODEL", "qwen3:4b-instruct")
 SUPPORTED_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".bmp", ".webp", ".txt", ".md", ".log"}
 MAX_SOURCE_CHARS = 5000
 
@@ -101,7 +103,7 @@ def _copy_input(source: str | os.PathLike[str]) -> Path:
 	shutil.copy2(path, destination)
 	return destination
 
-
+@yaspin(spinner=Spinners.dots, text="Extracting Source", timer=True)
 def extract_source(source: str | None, from_clipboard: bool) -> tuple[str, str]:
 	"""Extract text from a supported input and keep a workspace copy of the source."""
 	
@@ -123,17 +125,20 @@ def extract_source(source: str | None, from_clipboard: bool) -> tuple[str, str]:
 	
 	# If file is a PDF, run PDFReader
 	elif extension == ".pdf":
-		from pypdf import PdfReader
-		from tqdm import tqdm
+		# from pypdf import PdfReader
+		import pymupdf4llm
+		# from tqdm import tqdm
 
-		reader = PdfReader(str(path))
-		pages = []
-		with tqdm(total=len(reader.pages), desc=f"Reading {path.name}", unit="page") as bar:
-			for page_number, page in enumerate(PdfReader(str(path)).pages, start=1):
-				# Explicit page labels travel with the text into extraction and citation prompts.
-				page_text = (page.extract_text() or "").strip()
-				pages.append(f"[Page {page_number}]\n{page_text}")
-				bar.update(1)
+		chunks = pymupdf4llm.to_markdown(path, page_chunks=True, use_ocr=False)
+		pages: list[str] = []
+		for idx, chunk in enumerate(chunks, start=1):
+			meta = chunk.get("metadata") or {}
+			raw_page = meta.get("page")
+			page_num = (raw_page + 1) if isinstance(raw_page, int) else idx
+			body = (chunk.get("text") or "").strip()
+			pages.append(f"< --- PAGE {page_num} START --- >\n\n{body}\n\n< --- PAGE {page_num} END --- >\n\n")
+						
+
 		text = "\n\n".join(pages)
 	
 	# Otherwise, read the file as a .txt
@@ -194,7 +199,7 @@ def split_source_text(text: str, max_chars: int = MAX_SOURCE_CHARS) -> list[str]
 			chunks.append(f"{page_label}{current}")
 	return chunks
 
-
+@yaspin(spinner=Spinners.dots, text="Normalizing Language", timer=True)
 def _normalize_language(text: str) -> tuple[str, str]:
 	"""Detect the source language and translate non-English text for consistent extraction."""
 	import argostranslate.translate
@@ -223,7 +228,9 @@ def _chat(messages: list[dict[str, str]]) -> str:
 	import ollama
 
 	try:
-		response = ollama.chat(model=LLM_MODEL, messages=messages, options={"num_ctx": 8192, "temperature": 0.1})
+		# response = ollama.chat(model=LLM_MODEL, messages=messages, options={"num_ctx": 8192, "temperature": 0.1})
+		response = ollama.chat(model=LLM_MODEL, messages=messages, options={"temperature": 0.1})
+		# print(response["message"]["content"])
 	except Exception as exc:
 		raise RuntimeError(
 			f"Could not use Ollama model {LLM_MODEL!r}. Start Ollama and ensure the model "
@@ -269,93 +276,100 @@ def build_and_audit_md(source_name: str, raw_text: str) -> str:
 	if not raw_text.strip():
 		raise ValueError("The source contains no readable text.")
 	detected_language, normalized_text = _normalize_language(raw_text)
-
-	# Edit system prompts for answering HERE
-	draft_prompt = (
-		"Extract technical datasheet facts as Markdown using exactly these headings: "
-		"'## 1. CRITICAL Constraints (Safety, Absolute Maximums, Hard Limits)', "
-		"'## 2. HIGH Importance (Operating Ranges, Interfaces, Timing)', "
-		"'## 3. MEDIUM / Reference Notes (Defaults, Packaging, General Behavior)', "
-		"and '## Audit Notes'. Rank each fact, name its category, and explain briefly why it matters. "
-		"Write each fact as one concise bullet, for example "
-		"'- **[Electrical / Power | Critical]** Maximum supply voltage is 5.5 V — exceeding "
-		"this limit risks damage.' Replace the example with facts from the source; never output "
-		"the words 'fact' or 'why it matters' as placeholders. Do not split a fact into "
-		"separate Fact, Category, or Explanation bullets. Do not add per-fact audit statuses. "
-		"Cite every fact immediately with its original source, using '(p. N)' for [Page N] "
-		"and '(source: filename)' when no page number exists. Never invent a value, page, or citation; "
-		"write 'Not specified in this excerpt' for empty sections."
-	)
-	audit_prompt = (
-		"Audit the draft against only the original excerpt below. Correct unsupported claims, "
-		"numbers, units, and citations; do not add outside knowledge. Keep all four headings "
-		"and cite every fact. State briefly what was checked under Audit Notes. Add "
-		"'**Audit Status:** PASS' if no corrections were needed or "
-		"'**Audit Status:** FIXED_OMISSIONS' if claims were corrected or removed."
-	)
-	merged = {key: [] for key in ("critical", "high", "medium", "audit")}
-	chunks = split_source_text(normalized_text)
-	audit_status = "PASS"
-
-	from tqdm import tqdm
-	with tqdm(total=len(chunks), desc=f"Writing {source_name}'s markdown transcript", unit="chunk") as bar:
-		for chunk_number, chunk in enumerate(chunks, start=1):
-			draft = _chat([
-				{"role": "system", "content": draft_prompt},
-				{"role": "user", "content": f"Source: {source_name}\n\n{chunk}"},
-			])
-			audited = _chat([
-				{"role": "system", "content": audit_prompt},
-				{"role": "user", "content": f"ORIGINAL:\n{chunk}\n\nDRAFT:\n{draft}"},
-			])
-			draft_sections = _extract_section_bodies(draft)
-			audited_sections = _extract_section_bodies(audited)
-			required_sections = ("critical", "high", "medium")
-			audit_incomplete = not all(audited_sections[section] for section in required_sections)
-			if audit_incomplete:
-				# Keep useful extracted facts, but mark the missing audit response explicitly.
-				audit_status = "AUDIT_INCOMPLETE"
-				chosen_sections = draft_sections
-			else:
-				chosen_sections = audited_sections
-			if audit_status != "AUDIT_INCOMPLETE" and re.search(
-				r"\bFIXED_OMISSIONS\b", audited, flags=re.IGNORECASE
-			):
-				audit_status = "FIXED_OMISSIONS"
-			page_match = re.match(r"^\[Page (\d+)\]", chunk)
-			citation = f"(p. {page_match.group(1)})" if page_match else f"(source: {source_name})"
-			if audit_incomplete:
-				merged["audit"].append(
-					f"- Audit response omitted summary sections; retained the draft for source verification. {citation}"
-				)
-			for section, lines in chosen_sections.items():
-				if lines:
-					merged[section].extend(_apply_source_citation(lines, citation))
-			merged["audit"].append(
-				f"- Checked source excerpt {chunk_number} of {len(chunks)}. {citation}"
-			)
-			bar.update(1)
-
-	headings = (
-		("critical", "## 1. CRITICAL Constraints (Safety, Absolute Maximums, Hard Limits)"),
-		("high", "## 2. HIGH Importance (Operating Ranges, Interfaces, Timing)"),
-		("medium", "## 3. MEDIUM / Reference Notes (Defaults, Packaging, General Behavior)"),
-		("audit", "## Audit Notes"),
-	)
-	output = []
-	for section, heading in headings:
-		output.append(heading)
-		output.extend(merged[section] or ["- Not specified in the source."])
-
+			
+	# Store text into .md file
 	safe_stem = Path(source_name).stem or "datasheet"
 	output_path = OUT_DIR / f"{safe_stem}.md"
-	header = (
-		f"# Source: {source_name}\n"
-		f"- **Detected Language:** {detected_language}\n"
-		f"- **Audit Status:** {audit_status}\n\n"
-	)
-	output_path.write_text(header + "\n".join(output) + "\n", encoding="utf-8")
+	output_path.write_text(normalized_text, encoding="utf-8")
+	print(f"{BLUE}[SAVED] {output_path}{RESET}")
 	return str(output_path)
+
+	# # Edit system prompts for answering HERE
+	# draft_prompt = (
+	# 	"Extract technical datasheet facts as Markdown using exactly these headings: "
+	# 	"'## 1. CRITICAL Constraints (Safety, Absolute Maximums, Hard Limits)', "
+	# 	"'## 2. HIGH Importance (Operating Ranges, Interfaces, Timing)', "
+	# 	"'## 3. MEDIUM / Reference Notes (Defaults, Packaging, General Behavior)', "
+	# 	"and '## Audit Notes'. Rank each fact, name its category, and explain briefly why it matters. "
+	# 	"Write each fact as one concise bullet, for example "
+	# 	"'- **[Electrical / Power | Critical]** Maximum supply voltage is 5.5 V — exceeding "
+	# 	"this limit risks damage.' Replace the example with facts from the source; never output "
+	# 	"the words 'fact' or 'why it matters' as placeholders. Do not split a fact into "
+	# 	"separate Fact, Category, or Explanation bullets. Do not add per-fact audit statuses. "
+	# 	"Cite every fact immediately with its original source, using '(p. N)' for [Page N] "
+	# 	"and '(source: filename)' when no page number exists. Never invent a value, page, or citation; "
+	# 	"write 'Not specified in this excerpt' for empty sections."
+	# )
+	# audit_prompt = (
+	# 	"Audit the draft against only the original excerpt below. Correct unsupported claims, "
+	# 	"numbers, units, and citations; do not add outside knowledge. Keep all four headings "
+	# 	"and cite every fact. State briefly what was checked under Audit Notes. Add "
+	# 	"'**Audit Status:** PASS' if no corrections were needed or "
+	# 	"'**Audit Status:** FIXED_OMISSIONS' if claims were corrected or removed."
+	# )
+	# merged = {key: [] for key in ("critical", "high", "medium", "audit")}
+	# chunks = split_source_text(normalized_text)
+	# audit_status = "PASS"
+
+	# from tqdm import tqdm
+	# with tqdm(total=len(chunks), desc=f"Writing {source_name}'s markdown transcript", unit="chunk") as bar:
+	# 	for chunk_number, chunk in enumerate(chunks, start=1):
+	# 		draft = _chat([
+	# 			{"role": "system", "content": draft_prompt},
+	# 			{"role": "user", "content": f"Source: {source_name}\n\n{chunk}"},
+	# 		])
+	# 		audited = _chat([
+	# 			{"role": "system", "content": audit_prompt},
+	# 			{"role": "user", "content": f"ORIGINAL:\n{chunk}\n\nDRAFT:\n{draft}"},
+	# 		])
+	# 		draft_sections = _extract_section_bodies(draft)
+	# 		audited_sections = _extract_section_bodies(audited)
+	# 		required_sections = ("critical", "high", "medium")
+	# 		audit_incomplete = not all(audited_sections[section] for section in required_sections)
+	# 		if audit_incomplete:
+	# 			# Keep useful extracted facts, but mark the missing audit response explicitly.
+	# 			audit_status = "AUDIT_INCOMPLETE"
+	# 			chosen_sections = draft_sections
+	# 		else:
+	# 			chosen_sections = audited_sections
+	# 		if audit_status != "AUDIT_INCOMPLETE" and re.search(
+	# 			r"\bFIXED_OMISSIONS\b", audited, flags=re.IGNORECASE
+	# 		):
+	# 			audit_status = "FIXED_OMISSIONS"
+	# 		page_match = re.match(r"^\[Page (\d+)\]", chunk)
+	# 		citation = f"(p. {page_match.group(1)})" if page_match else f"(source: {source_name})"
+	# 		if audit_incomplete:
+	# 			merged["audit"].append(
+	# 				f"- Audit response omitted summary sections; retained the draft for source verification. {citation}"
+	# 			)
+	# 		for section, lines in chosen_sections.items():
+	# 			if lines:
+	# 				merged[section].extend(_apply_source_citation(lines, citation))
+	# 		merged["audit"].append(
+	# 			f"- Checked source excerpt {chunk_number} of {len(chunks)}. {citation}"
+	# 		)
+	# 		bar.update(1)
+
+	# headings = (
+	# 	("critical", "## 1. CRITICAL Constraints (Safety, Absolute Maximums, Hard Limits)"),
+	# 	("high", "## 2. HIGH Importance (Operating Ranges, Interfaces, Timing)"),
+	# 	("medium", "## 3. MEDIUM / Reference Notes (Defaults, Packaging, General Behavior)"),
+	# 	("audit", "## Audit Notes"),
+	# )
+	# output = []
+	# for section, heading in headings:
+	# 	output.append(heading)
+	# 	output.extend(merged[section] or ["- Not specified in the source."])
+
+	# safe_stem = Path(source_name).stem or "datasheet"
+	# output_path = OUT_DIR / f"{safe_stem}.md"
+	# header = (
+	# 	f"# Source: {source_name}\n"
+	# 	f"- **Detected Language:** {detected_language}\n"
+	# 	f"- **Audit Status:** {audit_status}\n\n"
+	# )
+	# output_path.write_text(header + "\n".join(output) + "\n", encoding="utf-8")
+	# return str(output_path)
 
 
 def listen_voice(seconds: int = 5, sr: int = 16000) -> str:
@@ -423,7 +437,7 @@ def _format_and_strip(raw_reply: str) -> tuple[str, str]:
 	colored = re.sub(r"\[VAL\](.*?)\[/VAL\]", rf"{GREEN}\1{RESET}", colored)
 	return colored, tts_text
 
-
+@yaspin(spinner=Spinners.dots, text="Answering Question", timer=True)
 def answer_from_md(md_path: str, question: str, speak: bool = False) -> str:
 	"""Answer a question using one generated Markdown datasheet summary."""
 	path = Path(md_path).expanduser().resolve()
@@ -475,6 +489,56 @@ def answer_from_md(md_path: str, question: str, speak: bool = False) -> str:
 	return tts_reply
 
 
+def answer_from_text(text_src: str, question: str, speak: bool = False) -> str:
+	"""Answer a question using raw text as source."""
+	if not text_src.strip():
+		raise ValueError(f"Source text is empty")
+	if not question.strip():
+		raise ValueError("A question is required.")
+
+	# Edit system prompt for answering HERE
+	system_prompt = (
+		"You are a concise hardware datasheet voice assistant. Answer strictly from the SPEC SHEET.\n"
+		"Rules:\n"
+		"1. Start with the direct answer in sentence 1. If the asked value is missing, immediately state "
+		"'The spec sheet does not state [metric].' and mention at most 1-2 closely related limits.\n"
+		"2. Keep the entire reply under short sentences. Never add filler intros ('Based on the provided...'), "
+		"speculation about part-number typos, or closing advice ('refer to the datasheet').\n"
+		"3. Write plain sentences only—no bullet lists, line breaks, #, or *.\n"
+		"4. Always provide the page citation of a fact.\n"
+		"5. Wrap EVERY metric name in [VAR]...[/VAR], EVERY danger/max limit in [WARN]...[/WARN], and EVERY normal number/unit in [VAL]...[/VAL] without failure.\n\n"
+		"Example 1 (found):\n"
+		"The [VAR]maximum drain-source voltage[/VAR] is [WARN]10 V[/WARN] and the [VAR]maximum current[/VAR] is [WARN]25 A[/WARN] (p. 1).\n\n"
+		"Example 2 (missing):\n"
+		"The spec sheet does not state the [VAR]maximum output voltage[/VAR]. The closest limits listed are a [VAR]maximum D-S voltage[/VAR]"
+		" of [WARN]10 V[/WARN] (p. 5) and a [VAR]switching frequency[/VAR] of [VAL]500 kHz[/VAL] (p. 9).\n"
+	)
+
+	# LLM processing
+	raw_reply = _chat([
+		{
+			"role": "system",
+			"content": system_prompt,
+		},
+		{
+			"role": "user",
+			"content": f"""
+				SPEC SHEET:\n{text_src}\n\nQUESTION:\n{question}.\n
+				Format your answer using [VAR]...[/VAR], [WARN]...[/WARN], and [VAL]...[/VAL] tags and page citations precisely like the examples.\n
+				Don't forget the '/' to end your tags.
+				Keep it short, straight to the values and/or confirmation.
+				Don't lie if you can't find a value.
+				Get the correct page citation.
+			"""
+		},
+	])
+	colored_reply, tts_reply = _format_and_strip(raw_reply)
+	print(f"\n{CYAN}[AGENT]{RESET} {colored_reply}\n")
+	if speak:
+		speak_answer(tts_reply)
+	return tts_reply
+
+
 def build_parser() -> argparse.ArgumentParser:
 	"""Create the command-line interface for standalone testing and ingestion."""
 	parser = argparse.ArgumentParser(
@@ -493,10 +557,12 @@ def build_parser() -> argparse.ArgumentParser:
 	ingest.add_argument("source", nargs="?", help="PDF, image, text, Markdown, or log file.")
 	ingest.add_argument("--clipboard", action="store_true", help="Read clipboard text or image.")
 	ask = subparsers.add_parser("ask", help="Ask a question about a generated Markdown spec.")
+	# ask.add_argument("source", nargs="?", help="PDF, image, text, Markdown, or log file.")
 	ask.add_argument("md_file", help="Path to a Markdown spec sheet.")
 	ask.add_argument("question", nargs="?", help="Question to answer.")
 	ask.add_argument("--voice", action="store_true", help="Record the question from a microphone.")
 	ask.add_argument("--speak", action="store_true", help="Speak the answer aloud.")
+	ask.add_argument("--clipboard", action="store_true", help="Read clipboard text or image.")
 	return parser
 
 
@@ -505,19 +571,46 @@ def main(argv: list[str] | None = None) -> int:
 	parser = build_parser()
 	args = parser.parse_args(argv)
 	try:
+		# if args.cmd == "ingest":
+		# 	if args.clipboard == bool(args.source):
+		# 		parser.error("Choose exactly one input: a file path or --clipboard.")
+		# 	name, raw_text = extract_source(args.source, args.clipboard)
+		# 	if len(raw_text.strip()) < 10:
+		# 		raise ValueError(f"Not enough readable text was extracted from {name}.")
+		# 	output = build_and_audit_md(name, raw_text)
+		# 	print(f"{BLUE}[SAVED] {output}{RESET}")
+		# 	return 0
+
+		# question = listen_voice() if args.voice else (args.question or "")
+		# if not question.strip():
+		# 	parser.error("Provide a question or use --voice.")
+		# answer_from_md(args.md_file, question, speak=args.speak)
+		# return 0
+
+		# question = listen_voice() if args.voice else (args.question or "")
+		# if not question.strip():
+		# 	parser.error("Provide a question or use --voice.")
+		# _, raw_text = extract_source(args.source, args.clipboard)
+		# print(raw_text)
+		# answer_from_text(raw_text, question, speak=args.speak)
+		# return 0
 		if args.cmd == "ingest":
 			if args.clipboard == bool(args.source):
 				parser.error("Choose exactly one input: a file path or --clipboard.")
+			
+			# Extracting raw text
 			name, raw_text = extract_source(args.source, args.clipboard)
 			if len(raw_text.strip()) < 10:
 				raise ValueError(f"Not enough readable text was extracted from {name}.")
 			output = build_and_audit_md(name, raw_text)
-			print(f"{BLUE}[SAVED] {output}{RESET}")
 			return 0
 
+		# Getting Question
 		question = listen_voice() if args.voice else (args.question or "")
 		if not question.strip():
 			parser.error("Provide a question or use --voice.")
+		
+		# LLM Answers here
 		answer_from_md(args.md_file, question, speak=args.speak)
 		return 0
 	except (OSError, ValueError, RuntimeError, ImportError) as exc:
