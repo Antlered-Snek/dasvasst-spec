@@ -43,7 +43,7 @@ RMS_THRESHOLD = 0.015  # tune to your mic/room noise floor
 PRE_ROLL_SEC = 1.5
 FRAME_SEC = 0.2
 SILENCE_STOP_SEC = 0.5
-MAX_UTTERANCE_SEC = 7.0
+MAX_UTTERANCE_SEC = 15.0
 VAD_FILTER = False  # The streaming recorder already detects speech and trims silence.
 whisper: WhisperModel | None = None
 
@@ -154,7 +154,7 @@ def transcribe(audio: np.ndarray) -> str:
 	)
 	# print(f"{YELLOW}[WHISPER] Transcribing ({cleaned.size / SR:.1f}s)...{RESET}", flush=True)
 	transcript = " ".join(s.text.strip() for s in list(segments)).strip()
-	print(f"{GREEN}[HEARD]{RESET} {transcript!r}", flush=True)
+	print(f"\n{GREEN}[HEARD]{RESET} {transcript!r}", flush=True)
 	return transcript
 
 
@@ -174,7 +174,7 @@ def list_inputs() -> list[str]:
 		and (spec_tool.INPUT_DIR / name).suffix.lower() in spec_tool.SUPPORTED_EXTENSIONS
 	]
 
-
+@yaspin(spinner=Spinners.dots, text="Processing Command...", timer=True)
 def route_command(
 	utterance: str,
 	available_specs: list[str],
@@ -184,7 +184,7 @@ def route_command(
 	"""Map a natural-language request to a safe action or a clarifying question."""
 	def clarify(message: str | None = None) -> dict:
 		return {
-			"action": "clarify",
+			"action": f"clarify",
 			"message": message or "I didn't understand that. Would you like to process a file or ask about a datasheet?",
 		}
 
@@ -232,11 +232,12 @@ def route_command(
 	if not isinstance(plan, dict):
 		return clarify()
 
+
+	# Processing LLM Answer
 	action = plan.get("action")
 	if action == "clarify":
 		message = plan.get("message")
 		return clarify(message.strip() if isinstance(message, str) and message.strip() else None)
-
 	confidence = plan.get("confidence")
 	if (
 		not isinstance(confidence, (int, float))
@@ -259,7 +260,6 @@ def route_command(
 	else:
 		return clarify()
 	return plan
-
 
 def clarify_command(utterance: str, available_specs: list[str], available_inputs: list[str]) -> dict:
 	"""Ask and listen for brief follow-ups instead of requiring the wake phrase again."""
@@ -427,7 +427,7 @@ def main():
 			try:
 				# Process the command
 				plan = clarify_command(command_text, list_specs(str(spec_tool.OUT_DIR)), list_inputs())
-				print(f"{BLUE}[PLAN] {plan}{RESET}")
+				# print(f"{BLUE}[PLAN] {plan}{RESET}")
 				
 				# Continue loop if the Plan needs Clarification or is Not confirmed
 				if plan.get("action") == "clarify":
