@@ -2,8 +2,7 @@
 .vscode
 inputs/*
 specs_md/*
-models/*
-!models/whisper/
-!models/voices/
+models/whisper/*
+# models/voices/*
 __pycache__/
 *.py[cod]

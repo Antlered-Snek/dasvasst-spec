@@ -56,15 +56,25 @@ Despite this, cases where markdown file actually exceeds the **context window** 
 Due to how heavy LLM's are, Qwen Does have a **cold-start** issue. The first time you ask it a question on a document it never read before, it may take upwards of *30 seconds* instead of the usual sub-10 second speeds I have observed using my machine. This also gets reset whenever the local Ollama server gets reset, so do expect to wait a bit.
 
 
-## Requirements
+## Setup
 The program requires Python 3.10 or later.
+
+Setup can either be done manually, or by using the available *setup scripts* in the `/setup` directory:
+- `setup.ps1` for Windows.
+- `setup.sh` for Linux/macOS 
+
+For manual setup, follow the steps below. make sure to do execute these within the **root of the repository**.
 
 Install the packages in `requirements.txt`.
 ```shell
 python -m pip install -r requirements.txt
 ```
 
-The requirements would have already installed [Ollama](https://ollama.com/).
+The requirements would have already installed the [Ollama](https://ollama.com/) Python library, but not the server itself. Install it with:
+```shell
+curl -fsSL https://ollama.com/install.sh | sh
+```
+
 Go ahead and download `qwen3:4b-instruct` as it is the default LLM used in the project:
 ```shell
 ollama pull qwen3:4b-instruct
@@ -72,6 +82,25 @@ ollama pull qwen3:4b-instruct
 
 So far, changing configs or models requires you to *modify* the script itself.
 Whether because of perforamance issues, you can use a different model by changing `DATASHEET_LLM_MODEL`.
+
+Open up python and execute the folowing to get the NMT model:
+```python
+import argostranslate.package
+argostranslate.package.update_package_index()
+available = argostranslate.package.get_available_packages()
+# Example: install Chinese ('zh') to English ('en')
+pkg = next(p for p in available if p.from_code == "zh" and p.to_code == "en")
+argostranslate.package.install_from_path(pkg.download())
+```
+
+Still within the root of the repo, execute these commands to get the voice models:
+```shell
+mkdir -p ./models/voices
+wget -P ./models/voices https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx
+wget -P ./models/voices https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json
+```
+
+You should be all setup now.
 
 ## Usage
 
