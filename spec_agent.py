@@ -39,32 +39,54 @@ SPEAK_RESPONSES = True  # Set False for on-screen responses only.
 MIN_INTENT_CONFIDENCE = 0.75
 MAX_CONFIRMATION_ATTEMPTS = 2
 MAX_CLARIFICATION_TURNS = 2
-RMS_THRESHOLD = 0.015  # tune to your mic/room noise floor
 PRE_ROLL_SEC = 1.5
-FRAME_SEC = 0.2
+VAD_FRAME_SAMPLES = 512
+FRAME_SEC = VAD_FRAME_SAMPLES / SR
+VAD_SPEECH_THRESHOLD = 0.5
+VAD_SILENCE_THRESHOLD = 0.35
 SILENCE_STOP_SEC = 0.5
+VAD_SPEECH_PAD_SEC = 0.2
 MAX_UTTERANCE_SEC = 15.0
 VAD_FILTER = False  # The streaming recorder already detects speech and trims silence.
 whisper: WhisperModel | None = None
 
 
-# Functions and Processes
-def rms_level(audio: np.ndarray) -> float:
-	"""Compute RMS energy without allocating a temporary squared-audio array."""
-	if audio.size == 0:
-		return 0.0
-	return float(np.sqrt(np.dot(audio, audio) / audio.size))
+# Classes
+class StreamingSileroVAD:
+	"""Run the bundled Silero ONNX model while preserving its recurrent state."""
 
+	def __init__(self):
+		from faster_whisper.vad import get_vad_model
+
+		self.session = get_vad_model().session
+		self.hidden = np.zeros((1, 1, 128), dtype=np.float32)
+		self.cell = np.zeros((1, 1, 128), dtype=np.float32)
+		self.context = np.zeros((1, 64), dtype=np.float32)
+
+	def speech_probability(self, frame: np.ndarray) -> float:
+		model_input = np.concatenate((self.context, frame.reshape(1, -1)), axis=1)
+		probabilities, self.hidden, self.cell = self.session.run(
+			None,
+			{
+				"input": model_input,
+				"h": self.hidden,
+				"c": self.cell,
+			},
+		)
+		self.context = frame[-64:].reshape(1, -1)
+		return float(np.asarray(probabilities).item())
+
+
+# Functions and Processes
 @yaspin(spinner=Spinners.dots, text="Recording...", timer=True)
 def record_utterance(
-	threshold: float = RMS_THRESHOLD,
 	pre_roll_sec: float = PRE_ROLL_SEC,
 	silence_stop_sec: float = SILENCE_STOP_SEC,
 	max_sec: float = MAX_UTTERANCE_SEC,
 ) -> np.ndarray:
 	"""Wait for speech onset, retain a short pre-roll, and stop after trailing silence."""
-	frame_samples = int(FRAME_SEC * SR)
-	pre_roll_frames = max(1, int(pre_roll_sec / FRAME_SEC))
+	frame_samples = VAD_FRAME_SAMPLES
+	pre_roll_frames = max(1, math.ceil(pre_roll_sec / FRAME_SEC))
 	stop_frames = max(1, math.ceil(silence_stop_sec / FRAME_SEC))
 	max_frames = max(1, math.ceil(max_sec / FRAME_SEC))
 
@@ -73,6 +95,7 @@ def record_utterance(
 	speaking = False
 	silent_streak = 0
 	frames_before_speech = 0
+	vad = StreamingSileroVAD()
 
 	with sd.InputStream(samplerate=SR, channels=1, dtype="float32", blocksize=frame_samples) as stream:
 		while True:
@@ -80,19 +103,19 @@ def record_utterance(
 				break
 			frame, _ = stream.read(frame_samples)
 			mono = frame.reshape(-1)
-			rms = rms_level(mono)
+			speech_probability = vad.speech_probability(mono)
 
 			if not speaking:
 				ring.append(mono)
 				frames_before_speech += 1
-				if rms >= threshold:
+				if speech_probability >= VAD_SPEECH_THRESHOLD:
 					# print(f"{YELLOW}[REC] Speech detected, recording...{RESET}", flush=True)
 					speaking = True
 					captured.extend(ring)
 					ring.clear()
 			else:
 				captured.append(mono)
-				if rms < threshold:
+				if speech_probability < VAD_SILENCE_THRESHOLD:
 					silent_streak += 1
 					if silent_streak >= stop_frames:
 						# print(f"{YELLOW}[REC] Silence detected, finished utterance.{RESET}", flush=True)
@@ -106,22 +129,30 @@ def record_utterance(
 	return np.concatenate(captured) if captured else np.empty(0, dtype=np.float32)
 
 
-def trim_edge_silence(audio: np.ndarray, threshold: float = RMS_THRESHOLD) -> np.ndarray:
-	"""Trim only leading and trailing low-energy frames so mid-sentence pauses stay intact."""
-	frame_len = int(FRAME_SEC * SR)
-	if len(audio) < frame_len:
+def trim_edge_silence(audio: np.ndarray) -> np.ndarray:
+	"""Trim leading and trailing silence using Silero probabilities, preserving interior pauses."""
+	if len(audio) < VAD_FRAME_SAMPLES:
 		return audio
 
-	n_frames = len(audio) // frame_len
-	frames = audio[: n_frames * frame_len].reshape(n_frames, frame_len)
-	frame_rms = np.sqrt(np.mean(np.square(frames), axis=1))
-	active_indices = np.flatnonzero(frame_rms >= threshold)
-	if active_indices.size == 0:
+	vad = StreamingSileroVAD()
+	active_indices = []
+	for start in range(0, len(audio), VAD_FRAME_SAMPLES):
+		frame = audio[start : start + VAD_FRAME_SAMPLES]
+		if frame.size < VAD_FRAME_SAMPLES:
+			frame = np.pad(frame, (0, VAD_FRAME_SAMPLES - frame.size))
+		if vad.speech_probability(frame) >= VAD_SPEECH_THRESHOLD:
+			active_indices.append(start // VAD_FRAME_SAMPLES)
+
+	if not active_indices:
 		return audio
 
-	start_idx = max(0, int(active_indices[0]) - 1)
-	end_idx = min(n_frames, int(active_indices[-1]) + 2)
-	return audio[start_idx * frame_len : end_idx * frame_len]
+	pad_samples = int(VAD_SPEECH_PAD_SEC * SR)
+	start_idx = max(0, active_indices[0] * VAD_FRAME_SAMPLES - pad_samples)
+	end_idx = min(
+		len(audio),
+		(active_indices[-1] + 1) * VAD_FRAME_SAMPLES + pad_samples,
+	)
+	return audio[start_idx:end_idx]
 
 
 def load_whisper_model() -> WhisperModel:
@@ -195,14 +226,17 @@ def route_command(
 	system_prompt = (
 		"You understand natural spoken requests as a local datasheet assistant. Infer what the "
 		"user means from ordinary conversational language, not just fixed commands. Common intents "
-		"include processing/reading/summarizing a file or clipboard, and asking a question about a "
+		"include processing/reading/summarizing a file and asking a question about a "
 		"processed datasheet. If the intent, file, or datasheet is ambiguous or missing, ask one "
 		"short clarifying question; do not guess and never force an action.\n"
+		# Archived clipboard-enabled prompt text:
+		# "include processing/reading/summarizing a file or clipboard, and asking a question about a "
 		"When conversation_context is present, use it to resolve the user's latest clarification "
 		"against the original request and the available files.\n"
 		"Return ONLY valid JSON in exactly one of these forms:\n"
 		'{"action":"ingest_file","path":"<exact path from available_inputs>","confidence":0.0-1.0}\n'
-		'{"action":"ingest_clipboard","confidence":0.0-1.0}\n'
+		# Archived clipboard action schema:
+		# '{"action":"ingest_clipboard","confidence":0.0-1.0}\n'
 		'{"action":"ask_spec","md_file":"<exact path from available_specs>","question":"<question>","confidence":0.0-1.0}\n'
 		'{"action":"clarify","message":"<short natural question>","confidence":0.0-1.0}\n'
 		"Only use an exact path from available_inputs for ingest_file. "
@@ -250,8 +284,8 @@ def route_command(
 	if action == "ingest_file":
 		if plan.get("path") not in available_inputs:
 			return clarify("Which file in the inputs folder should I process?")
-	elif action == "ingest_clipboard":
-		pass
+	# elif action == "ingest_clipboard":
+	# 	pass
 	elif action == "ask_spec":
 		if plan.get("md_file") not in available_specs:
 			return clarify("Which processed datasheet should I use?")
@@ -304,8 +338,8 @@ def confirmation_prompt(plan: dict) -> str:
 	if action == "ingest_file":
 		item = os.path.basename(plan["path"])
 		return f"I heard you ask me to process {CYAN}{item}{RESET}. {YELLOW}Should I go ahead?{RESET}"
-	if action == "ingest_clipboard":
-		return f"I heard you ask me to process the {CYAN}clipboard{RESET}. {YELLOW}Should I go ahead?{RESET}"
+	# if action == "ingest_clipboard":
+	# 	return f"I heard you ask me to process the {CYAN}clipboard{RESET}. {YELLOW}Should I go ahead?{RESET}"
 	if action == "ask_spec":
 		item = os.path.basename(plan["md_file"])
 		question = plan["question"].strip()
@@ -359,11 +393,11 @@ def run_plan(plan: dict):
 		out = spec_tool.build_and_audit_md(name, raw)
 		communicate(f"Done. The summary for {Path(out).stem} is saved in the specs_md folder.")
 
-	# Ingesting a clipboard to generate a .md
-	elif act == "ingest_clipboard":
-		name, raw = spec_tool.extract_source(None, from_clipboard=True)
-		out = spec_tool.build_and_audit_md(name, raw)
-		communicate(f"Done. The summary for {Path(out).stem} is saved in the specs_md folder.")
+	# Archived clipboard ingestion path:
+	# elif act == "ingest_clipboard":
+	# 	name, raw = spec_tool.extract_source(None, from_clipboard=True)
+	# 	out = spec_tool.build_and_audit_md(name, raw)
+	# 	communicate(f"Done. The summary for {Path(out).stem} is saved in the specs_md folder.")
 
 	# Reading a .md to answer a User's question
 	elif act == "ask_spec" and plan.get("md_file") and plan.get("question"):

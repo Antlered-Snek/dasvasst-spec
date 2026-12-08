@@ -6,7 +6,7 @@ import os
 import re
 import shutil
 import sys
-from datetime import datetime
+# from datetime import datetime  # Used by the archived clipboard feature.
 from pathlib import Path
 from yaspin import yaspin
 from yaspin.spinners import Spinners
@@ -23,19 +23,62 @@ RESET	= "\033[0m"
 
 
 # TTS Text Clean Up
+# _TTS_UNIT_MAP = [
+# 	(r"(?<=\d)\s*mV\b", " millivolts"),
+# 	(r"(?<=\d)\s*kV\b", " kilovolts"),
+# 	(r"(?<=\d)\s*V\b", " volts"),
+# 	(r"(?<=\d)\s*mA\b", " milliamps"),
+# 	(r"(?<=\d)\s*A\b", " amps"),
+# 	(r"(?<=\d)\s*kΩ\b|\b(?<=\d)\s*kOhm\b", " kilohms"),
+# 	(r"(?<=\d)\s*Ω\b|\b(?<=\d)\s*Ohm\b", " ohms"),
+# 	(r"(?<=\d)\s*MHz\b", " megahertz"),
+# 	(r"(?<=\d)\s*kHz\b", " kilohertz"),
+# 	(r"(?<=\d)\s*Hz\b", " hertz"),
+# 	(r"(?:[°º]\s*C|℃|(?<=\d)\s*deg\s*C)\b", " degrees Celsius"),
+# 	(r"\s*p\.\s*(\d+)", r", page \1"),  # Turns " (p. 1)" into ", (page 1)"
+# ]
 _TTS_UNIT_MAP = [
+	# Voltage
 	(r"(?<=\d)\s*mV\b", " millivolts"),
 	(r"(?<=\d)\s*kV\b", " kilovolts"),
 	(r"(?<=\d)\s*V\b", " volts"),
+	# Current
 	(r"(?<=\d)\s*mA\b", " milliamps"),
 	(r"(?<=\d)\s*A\b", " amps"),
-	(r"(?<=\d)\s*kΩ\b|\b(?<=\d)\s*kOhm\b", " kilohms"),
-	(r"(?<=\d)\s*Ω\b|\b(?<=\d)\s*Ohm\b", " ohms"),
+	# Power
+	(r"(?<=\d)\s*mW\b", " milliwatts"),
+	(r"(?<=\d)\s*W\b", " watts"),
+	# Resistance
+	(r"(?<=\d)\s*M(?:Ω|Ohm)\b", " megohms"),
+	(r"(?<=\d)\s*k(?:Ω|Ohm)\b", " kilohms"),
+	(r"(?<=\d)\s*(?:Ω|Ohm)\b", " ohms"),
+	# Capacitance (supports µ, μ, u, n, p)
+	(r"(?<=\d)\s*(?:µ|μ|u)F\b", " microfarads"),
+	(r"(?<=\d)\s*nF\b", " nanofarads"),
+	(r"(?<=\d)\s*pF\b", " picofarads"),
+	(r"(?<=\d)\s*F\b", " farads"),
+	# Inductance
+	(r"(?<=\d)\s*mH\b", " millihenries"),
+	(r"(?<=\d)\s*(?:µ|μ|u)H\b", " microhenries"),
+	# Frequency
+	(r"(?<=\d)\s*GHz\b", " gigahertz"),
 	(r"(?<=\d)\s*MHz\b", " megahertz"),
 	(r"(?<=\d)\s*kHz\b", " kilohertz"),
 	(r"(?<=\d)\s*Hz\b", " hertz"),
-	(r"\s*p\.\s*(\d+)", r", page \1"),  # Turns " (p. 1)" into ", (page 1)"
+	# Temperature
+	(r"(?:[°º]\s*C|℃|(?<=\d)\s*deg\s*C)\b", " degrees Celsius"),
+	# RF / Gain / Level
+	(r"(?<=\d)\s*dBm\b", " d B m"),
+	(r"(?<=\d)\s*dBi\b", " d B i"),
+	(r"(?<=\d)\s*dB\b", " decibels"),
+	# Memory / Storage (only after digits to avoid matching "MB" in names/words)
+	(r"(?<=\d)\s*GB\b", " gigabytes"),
+	(r"(?<=\d)\s*MB\b", " megabytes"),
+	(r"(?<=\d)\s*kB\b|\b(?<=\d)\s*KB\b", " kilobytes"),
+	# Page references
+	(r"\s*p\.\s*(\d+)", r", page \1"),
 ]
+
 
 
 # Configs
@@ -46,7 +89,8 @@ WHISPER_MODEL_DIR = WORK_DIR / "models" / "whisper"
 VOICE_MODEL = WORK_DIR / "models" / "voices" / "en_US-lessac-medium.onnx"
 # LLM_MODEL = os.environ.get("DATASHEET_LLM_MODEL", "qwen2.5:3b")
 LLM_MODEL = os.environ.get("DATASHEET_LLM_MODEL", "qwen3:4b-instruct")
-SUPPORTED_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".bmp", ".webp", ".txt", ".md", ".log"}
+# SUPPORTED_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".bmp", ".webp", ".txt", ".md", ".log"}
+SUPPORTED_EXTENSIONS = {".pdf", ".txt", ".md", ".log"}
 MAX_SOURCE_CHARS = 5000
 
 # Keep all generated and copied files beside the scripts, regardless of launch directory.
@@ -54,27 +98,30 @@ INPUT_DIR.mkdir(exist_ok=True)
 OUT_DIR.mkdir(exist_ok=True)
 
 
-def _clipboard_content() -> tuple[str, str]:
-	"""Read clipboard text or an image and persist a copy in the workspace inputs folder."""
-	from PIL import ImageGrab
+# Functions and Processes
+	# A lot of unused features such as OCR and clipboard features are archived
 
-	clipboard_image = ImageGrab.grabclipboard()
-	timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-	if clipboard_image is not None and hasattr(clipboard_image, "save"):
-		source_path = INPUT_DIR / f"clipboard-{timestamp}.png"
-		clipboard_image.save(source_path)
-		from rapidocr_onnxruntime import RapidOCR
+# def _clipboard_content() -> tuple[str, str]:
+# 	"""Read clipboard text or an image and persist a copy in the workspace inputs folder."""
+# 	from PIL import ImageGrab
 
-		result, _ = RapidOCR()(str(source_path))
-		text = "\n".join(line[1] for line in result) if result else ""
-		return source_path.name, text
+# 	clipboard_image = ImageGrab.grabclipboard()
+# 	timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+# 	if clipboard_image is not None and hasattr(clipboard_image, "save"):
+# 		source_path = INPUT_DIR / f"clipboard-{timestamp}.png"
+# 		clipboard_image.save(source_path)
+# 		from rapidocr_onnxruntime import RapidOCR
 
-	import pyperclip
+# 		result, _ = RapidOCR()(str(source_path))
+# 		text = "\n".join(line[1] for line in result) if result else ""
+# 		return source_path.name, text
 
-	text = pyperclip.paste() or ""
-	source_path = INPUT_DIR / f"clipboard-{timestamp}.txt"
-	source_path.write_text(text, encoding="utf-8")
-	return source_path.name, text
+# 	import pyperclip
+
+# 	text = pyperclip.paste() or ""
+# 	source_path = INPUT_DIR / f"clipboard-{timestamp}.txt"
+# 	source_path.write_text(text, encoding="utf-8")
+# 	return source_path.name, text
 
 
 def _copy_input(source: str | os.PathLike[str]) -> Path:
@@ -108,21 +155,21 @@ def _copy_input(source: str | os.PathLike[str]) -> Path:
 def extract_source(source: str | None, from_clipboard: bool) -> tuple[str, str]:
 	"""Extract text from a supported input and keep a workspace copy of the source."""
 	
-	# Check whether source exists or is from the clipboard
 	if from_clipboard:
-		return _clipboard_content()
+		raise ValueError("Clipboard ingestion is disabled.")
+		# return _clipboard_content()
 	if source is None:
-		raise ValueError("Provide an input file or use --clipboard.")
+		raise ValueError("Provide an input file.")
 
 	path = _copy_input(source)
 	extension = path.suffix.lower()
 	
-	# If file is an image, run OCR
 	if extension in {".png", ".jpg", ".jpeg", ".bmp", ".webp"}:
-		from rapidocr_onnxruntime import RapidOCR
-		print(f"{YELLOW}Reading OCR{RESET}", flush=True)
-		result, _ = RapidOCR()(str(path))
-		text = "\n".join(line[1] for line in result) if result else ""
+		raise ValueError("Image OCR is disabled. Use a PDF or text-based input file.")
+		# from rapidocr_onnxruntime import RapidOCR
+		# print(f"{YELLOW}Reading OCR{RESET}", flush=True)
+		# result, _ = RapidOCR()(str(path))
+		# text = "\n".join(line[1] for line in result) if result else ""
 	
 	# If file is a PDF, run PDFReader
 	elif extension == ".pdf":
@@ -149,7 +196,7 @@ def extract_source(source: str | None, from_clipboard: bool) -> tuple[str, str]:
 	if not text.strip():
 		raise ValueError(
 			f"No text could be extracted from {path.name}. "
-			"Scanned PDFs need to be converted to images or OCR'd before ingestion."
+			"Scanned PDFs without selectable text are not supported."
 		)
 	return path.name, text
 
@@ -686,28 +733,29 @@ def answer_from_text(text_src: str, question: str, speak: bool = False) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
 	"""Create the command-line interface for standalone testing and ingestion."""
+	# Archived CLI example: python spec_tool.py ingest --clipboard
 	parser = argparse.ArgumentParser(
 		prog="spec_tool.py",
 		description="Ingest datasheets into cited Markdown and answer questions locally.",
 		epilog=(
 			"Examples:\n"
 			"  python spec_tool.py ingest ./datasheets/sensor.pdf\n"
-			"  python spec_tool.py ingest --clipboard\n"
 			"  python spec_tool.py ask ./specs_md/sensor.md \"What is the max voltage?\" --speak"
 		),
 		formatter_class=argparse.RawDescriptionHelpFormatter,
 	)
 	subparsers = parser.add_subparsers(dest="cmd", required=True)
 	ingest = subparsers.add_parser("ingest", help="Extract and summarize a datasheet.")
-	ingest.add_argument("source", nargs="?", help="PDF, image, text, Markdown, or log file.")
-	ingest.add_argument("--clipboard", action="store_true", help="Read clipboard text or image.")
+	# ingest.add_argument("source", nargs="?", help="PDF, image, text, Markdown, or log file.")
+	# ingest.add_argument("--clipboard", action="store_true", help="Read clipboard text or image.")
+	ingest.add_argument("source", help="PDF, text, Markdown, or log file.")
 	ask = subparsers.add_parser("ask", help="Ask a question about a generated Markdown spec.")
 	# ask.add_argument("source", nargs="?", help="PDF, image, text, Markdown, or log file.")
+	# ask.add_argument("--clipboard", action="store_true", help="Read clipboard text or image.")
 	ask.add_argument("md_file", help="Path to a Markdown spec sheet.")
 	ask.add_argument("question", nargs="?", help="Question to answer.")
 	ask.add_argument("--voice", action="store_true", help="Record the question from a microphone.")
 	ask.add_argument("--speak", action="store_true", help="Speak the answer aloud.")
-	ask.add_argument("--clipboard", action="store_true", help="Read clipboard text or image.")
 	return parser
 
 
@@ -740,11 +788,8 @@ def main(argv: list[str] | None = None) -> int:
 		# answer_from_text(raw_text, question, speak=args.speak)
 		# return 0
 		if args.cmd == "ingest":
-			if args.clipboard == bool(args.source):
-				parser.error("Choose exactly one input: a file path or --clipboard.")
-			
 			# Extracting raw text
-			name, raw_text = extract_source(args.source, args.clipboard)
+			name, raw_text = extract_source(args.source, from_clipboard=False)
 			if len(raw_text.strip()) < 10:
 				raise ValueError(f"Not enough readable text was extracted from {name}.")
 			output = build_and_audit_md(name, raw_text)

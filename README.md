@@ -1,50 +1,109 @@
-# Datasheet Reader
+# DASVASST
 
-The project has two entry points:
+DASVASST, short for **Datasheet-Summarizing Voice Assistant**, is a program which utilizes a locally run LLM to answer the users' questions on technical documentation through *voice commands*.  
 
-- `spec_agent.py` listens for the configured wake phrase (default: **“computer”**) and routes voice commands.
-- `spec_tool.py` ingests files or answers questions directly from a terminal.
+It is an **AI-powered search tool** that allows engineers to locally look-up information within *dense technical documents* while their hands are busy with other tasks.
 
-Voice-agent settings are at the top of `spec_agent.py`. By default, commands require a
-spoken yes/no confirmation and responses are spoken aloud. The agent records until
-trailing silence, with a 15-second maximum utterance by default. Adjust
-`CONFIRM_ACTIONS`, `SPEAK_RESPONSES`, `MAX_UTTERANCE_SEC`, `PRE_ROLL_SEC`,
-`FRAME_SEC`, and `SILENCE_STOP_SEC` there to change those behaviors. Unclear requests
-prompt for clarification and listen for a follow-up rather than running an action.
+The program also acts as a blazingly *fast* and *accurate* summarizer for those who are comfortable with the terminal. 
 
-## Setup
+```text
+██████╗  █████╗  ██████╗██╗   ██╗ █████╗  ██████╗ ██████╗████████╗
+██╔══██╗██╔══██╗██╔════╝██║   ██║██╔══██╗██╔════╝██╔════╝╚══██╔══╝
+██║  ██║███████║╚█████╗ ██║   ██║███████║╚█████╗ ╚█████╗    ██║
+██║  ██║██╔══██║ ╚═══██╗╚██╗ ██╔╝██╔══██║ ╚═══██╗ ╚═══██╗   ██║
+██████╔╝██║  ██║██████╔╝ ╚████╔╝ ██║  ██║██████╔╝██████╔╝   ██║
+╚═════╝ ╚═╝  ╚═╝╚═════╝   ╚═══╝  ╚═╝  ╚═╝╚═════╝ ╚═════╝    ╚═╝
+```
+                                            
 
-Use Python 3.10 or later, install the packages in `requirements.txt`, and install
-[Ollama](https://ollama.com/). Start Ollama and download the default model:
+## Features
 
-```sh
+### Speech Recognition and TTS
+- Full *voice command* implementation, everything can be done through only speech.
+- Configurable TTS answers.
+
+### LLM Actions
+- Technical document **ingestion**, which processes them into markdown for LLM's to read easily.
+- **Asking** the LLM questions about information within ingested documents.
+	- Accurate *page citations*.
+	- Quick, un-bloated, easy-to-understand answers.
+
+## Design Decisions
+This section covers the several challenges and decision decisions the author has encountered throughout development.
+The contents are purely educational for those who would like to build a similar project or are curious about the technical challenges of the project.
+
+The program utilizes 5 types of AI:
+
+| Type of AI                       | Model Family    | Role                                                  |
+| -------------------------------- | --------------- | ----------------------------------------------------- |
+| Large Language Model (LLM)       | Qwen            | processes the user's commands to do actions           |
+| Speech-to-Text (ASR)             | Whisper         | transcribes the user's speech into text commands      |
+| Voice Activity Detection (VAD)   | SIlero VAD      | detects when human speech has started/ended           |
+| Text-to-Speech (TTS)             | Piper TTS       | outputting information for the user through speech    |
+| Neural Machine Translation (NMT) | Argos Translate | translates datasheets of foreign languages to English |
+
+`qwen3:4b-instruct` is the LLM used as it provides a good balance between accuracty and inference speed. Weaker models such as `qwen2.5:3b` were used early in development with mixed results.
+
+`faster-whisper-small` is used for ASR, whose output, given to Qwen, is responsible for running the program's commands, mainly file **ingestion** and **answering** questions.
+
+Whisper shows its confidence to Qwen, allowing the Voice-Assistant to ask for *clarification* to avoid unintended comamnd execution. Silero VAD, which comes packaged with Whisper, is also used independently as a lightweight model to detect the start and end of human speech.
+
+*By default*, the program itself constantly asks the user to confirm commands before executing them. Despite being a safety precaution, if the user deems this feature unnecessary, it can be disabled by setting `CONFIRM_ACTIONS` to `FALSE` within `spec_agent.py`'s configs section.
+
+The `pymupdf4llm` package is used during **ingestion** to process document text, converting them into markdown while preserving elemets such as lists and tables to allow LLM's to cleanly navigate through the information.
+Despite this, cases where markdown file actually exceeds the **context window** of the LLM is not uncommon, especially for microcontroller datasheets. This is why before being processed by the LLM, the text is first filtered by page using a normal deterministic filter. This also speeds up effective infererence, as unrelated pages are completedly omitted.
+
+Due to how heavy LLM's are, Qwen Does have a **cold-start** issue. The first time you ask it a question on a document it never read before, it may take upwards of *30 seconds* instead of the usual sub-10 second speeds I have observed using my machine. This also gets reset whenever the local Ollama server gets reset, so do expect to wait a bit.
+
+
+## Requirements
+The program requires Python 3.10 or later.
+
+Install the packages in `requirements.txt`.
+```shell
 python -m pip install -r requirements.txt
-ollama pull qwen2.5:3b
 ```
 
-Set `DATASHEET_LLM_MODEL` to use a different model already available in Ollama.
-Voice input and output require a working microphone and audio device.
-Non-English source files also need the matching Argos Translate language pair installed.
-
-## Use
-
-Put source files in `inputs/` (it is created automatically) and run:
-
-```sh
-python3 spec_tool.py ingest inputs/component.pdf
-python3 spec_tool.py ask specs_md/component.md "What is the maximum supply voltage?"
-python3 spec_tool.py ask specs_md/component.md --voice --speak
-python3 spec_tool.py ingest --clipboard
-python3 spec_agent.py
+The requirements would have already installed [Ollama](https://ollama.com/).
+Go ahead and download `qwen3:4b-instruct` as it is the default LLM used in the project:
+```shell
+ollama pull qwen3:4b-instruct
 ```
 
-Supported input types are PDF, common image formats, TXT, Markdown, and LOG.
-Files passed from elsewhere are copied into `inputs/`. Generated summaries are
-written to `specs_md/`; both directories live beside the scripts, independent of
-the current terminal directory. Whisper caches and the bundled Piper voice are kept
-under `models/` (`models/whisper/` and `models/voices/`).
-PDF page numbers are retained for citations.
+So far, changing configs or models requires you to *modify* the script itself.
+Whether because of perforamance issues, you can use a different model by changing `DATASHEET_LLM_MODEL`.
 
-The local model must be running in Ollama before ingestion or question answering.
-Scanned PDFs without selectable text currently need OCR'd images or text before
-ingestion.
+## Usage
+
+Before executing any scripts, you should be familiar with the placement of documents withing the program:
+- Place your technical documentation into the `/inputs` directory.
+- When processed, documentation gets converted to markdown and placed into `/specs_md`.
+
+![dasvasst_input.gif](assets/dasvasst_input.gif)
+
+___
+Using the main **Voice-Agent** version only requires executing the `spec_agent.py` script like shown below:
+```shell
+python spec_agent.py
+```
+At which point, regular operation will be a breeze as **DaSVAsst** recognizes commands in natural human language.
+Just start your command using the `CALLOUT` word, which is *"computer"* by default.
+
+==EXAMPLE GIF HERE==
+___
+A **Text-Only** version of the program without voice inputs is also available as `spec_tool.py`.
+Although running it as a main executable was originally for testing, use the command below the pull-up the help menu:
+```shell
+python spec_tool.py -h
+```
+It has the same basic functionality as the voice-agent version and for some users, they may find it faster to use it this way.
+
+![dasvasst_spectool.gif](assets/dasvasst_spectool.gif)
+
+Below are some generic use-case examples:
+```shell
+python spec_tool.py ingest inputs/component.pdf
+python spec_tool.py ask specs_md/component.md "What is the maximum supply voltage?"
+python spec_tool.py ask specs_md/component.md --voice --speak
+python spec_tool.py ingest --clipboard
+```

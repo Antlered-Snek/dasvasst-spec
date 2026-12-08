@@ -11,8 +11,6 @@ import sounddevice as sd
 import pyperclip
 from PIL import ImageGrab
 from pypdf import PdfReader
-
-# --- Local OCR ---
 from rapidocr_onnxruntime import RapidOCR
 
 # --- Local Language Detection & Translation ---
@@ -37,7 +35,7 @@ os.makedirs(INBOX_DIR, exist_ok=True)
 print("[INIT] Loading local AI models...")
 ocr_engine = RapidOCR()
 tts_voice = PiperVoice.load(VOICE_MODEL)
-print("[READY] Watching clipboard and ./inbox/ for specs...")
+print("[READY] Watching ./inbox/ for specs...")
 
 
 
@@ -45,8 +43,7 @@ print("[READY] Watching clipboard and ./inbox/ for specs...")
 
 
 
-# Processes
-# - - - OCR
+# Processes.
 def extract_text_from_image(img_input) -> str:
 	"""AI 1: Runs local ONNX OCR on an image path or numpy array."""
 	result, _ = ocr_engine(img_input)
@@ -54,7 +51,6 @@ def extract_text_from_image(img_input) -> str:
 		return ""
 	return "\n".join([line[1] for line in result])
 
-# - - - OCR
 def extract_text_from_pdf(pdf_path: str) -> str:
 	"""Extracts selectable PDF text, falling back to OCR if needed."""
 	reader = PdfReader(pdf_path)

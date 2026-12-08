@@ -7,7 +7,7 @@ piper-tts
 Pillow
 pyperclip
 pypdf
-rapidocr-onnxruntime
+# rapidocr-onnxruntime
 sounddevice
 nvidia-cublas-cu12
 nvidia-cudnn-cu12
