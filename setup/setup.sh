@@ -26,4 +26,8 @@ mkdir -p ./models/voices
 wget -nc -P ./models/voices https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx
 wget -nc -P ./models/voices https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json
 
+# Making Input and Ouput DIrectories
+mkdir -p ./inputs
+mkdir -p ./specs_md
+
 # Setup required because the models themselves are too big

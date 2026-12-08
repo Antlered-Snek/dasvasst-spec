@@ -21,10 +21,10 @@ if ($env:VIRTUAL_ENV -and (Test-Path (Join-Path $env:VIRTUAL_ENV "Scripts\python
     throw "Python was not found in PATH. Install Python and add it to PATH first."
 }
 
-# 1. Install Requirements
+# Install Requirements
 & $PythonExe @PythonArgsPrefix -m pip install -r requirements.txt
 
-# 2. Install Ollama (if missing) and pull model
+# Install Ollama (if missing) and pull model
 if (-not (Get-Command ollama -ErrorAction SilentlyContinue)) {
     if (Get-Command winget -ErrorAction SilentlyContinue) {
         Write-Host "Ollama not found. Installing via winget..."
@@ -37,7 +37,7 @@ if (-not (Get-Command ollama -ErrorAction SilentlyContinue)) {
 
 ollama pull qwen3:4b-instruct
 
-# 3. Install Argos Translate model (zh -> en)
+# Install Argos Translate model (zh -> en)
 $pyCode = @"
 import argostranslate.package
 
@@ -49,7 +49,7 @@ argostranslate.package.install_from_path(pkg.download())
 
 $pyCode | & $PythonExe @PythonArgsPrefix -
 
-# 4. Download Piper voice model
+# Download Piper voice model
 $voiceDir = ".\models\voices"
 New-Item -ItemType Directory -Force -Path $voiceDir | Out-Null
 
@@ -64,3 +64,8 @@ foreach ($url in $files) {
         Invoke-WebRequest -Uri $url -OutFile $outFile
     }
 }
+
+# Making Input and Ouput Directories
+New-Item -ItemType Directory -Force -Path ".\inputs", ".\specs_md" | Out-Null
+
+# This script is actually untested as I haven't used with this Windows Rip

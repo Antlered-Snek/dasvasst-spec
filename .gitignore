@@ -3,6 +3,6 @@
 inputs/*
 specs_md/*
 models/whisper/*
-# models/voices/*
+models/voices/*
 __pycache__/
 *.py[cod]
